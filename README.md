@@ -16,9 +16,9 @@ Public videos only.
 |---|---|
 | `server.py` | Backend (Python stdlib + yt-dlp). Serves frontend + API on `$PORT` (default 8080). |
 | `public/index.html` | Single-page frontend: platform tabs/themes, premium SVG logo + favicon, mobile-first. |
-| `requirements.txt` | Pinned `yt-dlp`. |
-| `Dockerfile` | `python:3.12-slim` + ffmpeg + Node.js 22 runtime. One service runs everything. |
-| `start.sh` | Starts optional PO-token provider (`POT_SERVER_CMD`), waits for `/ping`, then backend. Backend always starts. |
+| `requirements.txt` | Pinned `yt-dlp` + bgutil PO-token plugin 2.0.2. |
+| `Dockerfile` | Multi-stage: builds bgutil 2.0.2 PO-token server (Node 22), then `python:3.12-slim` + ffmpeg + Node 22. One service runs everything. |
+| `start.sh` | Starts PO-token provider (`POT_SERVER_CMD`), waits for `/ping`, then backend. Backend always starts. |
 
 ## API
 
@@ -124,14 +124,21 @@ thumbnail + platform badge (no broken embeds).
 ## YouTube bot-check / PO token (v3)
 
 YouTube sometimes flags datacenter IPs with "Sign in to confirm you're
-not a bot". The backend is wired for an optional local **bgutil PO-token
-provider** (Brainicism/bgutil-ytdlp-pot-provider, pinned version must
-match the pip plugin): when a provider answers
-`$POT_BASE_URL/ping` (default `http://127.0.0.1:4416`), YouTube extraction
-passes the provider base URL + `player_client=mweb,tv,web_safari` and the
-Node JS runtime; `/api/health` reports `"pot": true/false`. When the
-provider is absent/down, extraction proceeds as before and the friendly
-in-site error is shown — never a black code page.
+not a bot". The backend runs a local **bgutil PO-token provider**
+(Brainicism/bgutil-ytdlp-pot-provider **2.0.2**, owner-approved
+2026-12-17): the Dockerfile builds the Node server from the pinned
+`2.0.2` tag (`npm ci` + `npx tsc`, Node 22) into `/opt/bgutil`, and
+`requirements.txt` pins the matching pip plugin
+`bgutil-ytdlp-pot-provider==2.0.2` (versions must always match).
+`start.sh` launches it via `POT_SERVER_CMD`
+(`node /opt/bgutil/build/main.js --host 127.0.0.1 --port 4416`, localhost
+only, never exposed) and waits for `/ping`; the backend starts regardless
+if it fails. When the provider answers `$POT_BASE_URL/ping` (default
+`http://127.0.0.1:4416`), YouTube extraction passes the provider base URL
++ `player_client=mweb,tv,web_safari` and the Node JS runtime;
+`/api/health` reports `"pot": true/false`. When the provider is
+absent/down, extraction proceeds as before and the friendly in-site
+error is shown — never a black code page.
 
 **Honest limit:** upstream itself notes a PO token does **not** bypass
 IP-based login restrictions; on a flagged IP YouTube may still demand
