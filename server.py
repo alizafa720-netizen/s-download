@@ -66,6 +66,14 @@ YT_PLAYER_CLIENTS = [c.strip() for c in os.environ.get(
 # YT_DEBUG=1 -> yt-dlp verbose to stderr (toggle in Railway variables to
 # see the real extraction error in deploy logs). Default off.
 YT_DEBUG = os.environ.get("YT_DEBUG", "").strip() in ("1", "true", "yes")
+# Human pacing: a real person does not fire requests back-to-back.
+# Seconds slept between extraction requests (env YT_SLEEP_REQUESTS,
+# default 1, 0 disables). Helps IP reputation over time; it does not
+# unblock an IP YouTube has already flagged.
+try:
+    YT_SLEEP_REQUESTS = max(0.0, float(os.environ.get("YT_SLEEP_REQUESTS", "1")))
+except ValueError:
+    YT_SLEEP_REQUESTS = 1.0
 _POT_STATE = {"ok": False, "checked": 0.0}
 _POT_LOCK = threading.Lock()
 
@@ -93,6 +101,17 @@ def youtube_opts(opts, use_pot=True):
 
     Returns True if PO-token args were added (so callers can retry
     plain if the PO path itself fails with a bot check)."""
+    # Human pacing on every YouTube attempt (PO and plain retry alike):
+    # pause between extraction requests, and a short randomized pause
+    # before each download, like a person clicking through.
+    # Opt names verified against yt-dlp 2026.12.12 YoutubeDL params.
+    # No custom http_headers/User-Agent: yt-dlp already sends
+    # browser-like std headers and each player client sets its own;
+    # a hand-set UA mismatching the client would worsen bot score.
+    if YT_SLEEP_REQUESTS > 0:
+        opts["sleep_interval_requests"] = YT_SLEEP_REQUESTS
+    opts["sleep_interval"] = 1
+    opts["max_sleep_interval"] = 3
     if use_pot and pot_available():
         opts["extractor_args"] = {
             "youtubepot-bgutilhttp": {"base_url": [POT_BASE_URL]},
