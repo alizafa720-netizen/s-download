@@ -1,4 +1,4 @@
-# S Download — Video Downloader (v2)
+# S Download — Video Downloader (v3)
 
 Har platform ka **alag hissa, alag style, alag tareeqa**: TikTok, YouTube,
 Instagram aur Facebook — har ek ka apna themed section (`#tiktok`,
@@ -17,16 +17,17 @@ Public videos only.
 | `server.py` | Backend (Python stdlib + yt-dlp). Serves frontend + API on `$PORT` (default 8080). |
 | `public/index.html` | Single-page frontend: platform tabs/themes, premium SVG logo + favicon, mobile-first. |
 | `requirements.txt` | Pinned `yt-dlp`. |
-| `Dockerfile` | `python:3.12-slim` + ffmpeg. One service runs everything. |
+| `Dockerfile` | `python:3.12-slim` + ffmpeg + Node.js 22 runtime. One service runs everything. |
+| `start.sh` | Starts optional PO-token provider (`POT_SERVER_CMD`), waits for `/ping`, then backend. Backend always starts. |
 
 ## API
 
-- `GET /api/health` → `{ok, version:"2", yt_dlp, info_cache, prepared,
-  prepare_active, prepare_slots}`
+- `GET /api/health` → `{ok, version:"3", yt_dlp, info_cache, prepared,
+  prepare_active, prepare_slots, pot}` (`pot` = PO-token provider up?)
 - `POST /api/info` `{"url": "...", "platform": "YouTube"?}` (platform is a
   hint only — the host decides) →
   `{platform, title, thumbnail, duration, uploader, hashtags[], qualities[],
-  cached}`. Each quality: `{label, note, height, width, ext:"mp4", size_mb,
+  width, height, is_vertical, is_short, video_id, cached}`. Each quality: `{label, note, height, width, ext:"mp4", size_mb,
   format_id, has_audio}`. Qualities are deduplicated by resolution (short
   side, so portrait 1080×1920 = "1080p"), sorted high→low, and **only**
   include formats really present. Per platform: YouTube full ladder;
@@ -109,3 +110,31 @@ docker run -p 8080:8080 s-download
 - Downloads are prepared on the server first, so big files take a moment
   before the browser download starts. Caps: 2 hours / 800 MB.
 - Only download your own or permitted videos; respect each platform's terms.
+
+## Shorts-style side box (v3)
+
+Result card is a side-box layout for **all** platforms: preview box on the
+side (left on desktop, compact side-by-side on mobile — never stacked
+full-width), with title, hashtags + copy, quality buttons and the big
+Download MP4 button beside it in the same card. Vertical videos
+(Shorts/TikTok/Reels) get a portrait **9:16** box; landscape gets **16:9**.
+YouTube previews play in an embedded player on tap; other platforms keep
+thumbnail + platform badge (no broken embeds).
+
+## YouTube bot-check / PO token (v3)
+
+YouTube sometimes flags datacenter IPs with "Sign in to confirm you're
+not a bot". The backend is wired for an optional local **bgutil PO-token
+provider** (Brainicism/bgutil-ytdlp-pot-provider, pinned version must
+match the pip plugin): when a provider answers
+`$POT_BASE_URL/ping` (default `http://127.0.0.1:4416`), YouTube extraction
+passes the provider base URL + `player_client=mweb,tv,web_safari` and the
+Node JS runtime; `/api/health` reports `"pot": true/false`. When the
+provider is absent/down, extraction proceeds as before and the friendly
+in-site error is shown — never a black code page.
+
+**Honest limit:** upstream itself notes a PO token does **not** bypass
+IP-based login restrictions; on a flagged IP YouTube may still demand
+sign-in/cookies. We do not use anyone's account cookies. If the block
+persists, the remaining legitimate options are a cooldown or moving the
+backend to a fresh egress IP/region.

@@ -29,6 +29,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -41,7 +42,6 @@ PUBLIC = BASE / "public"
 PORT = int(os.environ.get("PORT", "8080"))
 MAX_DURATION = 2 * 60 * 60          # 2 hours
 MAX_SIZE_MB = 800
-VERSION = "2"
 
 INFO_CACHE_TTL = 10 * 60            # seconds
 INFO_CACHE_MAX = 500
@@ -50,6 +50,45 @@ PREPARE_SLOTS = int(os.environ.get("PREPARE_SLOTS", "4"))
 PREPARE_WAIT = 10                   # seconds to wait for a slot before 429
 RATE_LIMIT = 30                     # info+prepare requests per IP per minute
 RATE_WINDOW = 60
+VERSION = "3"
+# Optional bgutil PO-token provider (separate local HTTP server). When it
+# answers /ping, YouTube extraction routes through it; when it is absent
+# or down, extraction proceeds exactly as before. NOTE: a PO token does
+# not guarantee bypassing IP-based bot checks on flagged datacenter IPs.
+POT_BASE_URL = os.environ.get("POT_BASE_URL", "http://127.0.0.1:4416").rstrip("/")
+_POT_STATE = {"ok": False, "checked": 0.0}
+_POT_LOCK = threading.Lock()
+
+
+def pot_available():
+    """True if the local PO-token server answers /ping (cached 30s)."""
+    now = time.time()
+    with _POT_LOCK:
+        if now - _POT_STATE["checked"] < 30:
+            return _POT_STATE["ok"]
+    ok = False
+    try:
+        req = urllib.request.Request(POT_BASE_URL + "/ping")
+        with urllib.request.urlopen(req, timeout=1.5) as resp:
+            ok = resp.status == 200
+    except Exception:
+        ok = False
+    with _POT_LOCK:
+        _POT_STATE.update(ok=ok, checked=now)
+    return ok
+
+
+def youtube_opts(opts):
+    """Add PO-token provider args for YouTube when the provider is up."""
+    if pot_available():
+        opts["extractor_args"] = {
+            "youtubepot-bgutilhttp": {"base_url": [POT_BASE_URL]},
+            "youtube": {"player_client": ["mweb", "tv", "web_safari"]},
+        }
+        node = shutil.which("node")
+        if node:
+            opts["js_runtimes"] = {"node": {"path": node}}
+    return opts
 
 ALLOWED_HOSTS = {
     "tiktok.com": "TikTok",
@@ -150,6 +189,7 @@ def extract(url, platform=None, download=False, outtmpl=None, fmt=None):
         # Prefer formats with real filesizes where YouTube offers them;
         # the quality ladder itself comes from the actual format list.
         opts["youtube_include_dash_manifest"] = True
+        youtube_opts(opts)
     with yt_dlp.YoutubeDL(opts) as ydl:
         # process=False: keep the raw format list untouched so the exact
         # quality the user picks can be downloaded later from this same
@@ -162,7 +202,7 @@ def extract(url, platform=None, download=False, outtmpl=None, fmt=None):
     return info
 
 
-def download_from_info(info, fmt, outtmpl):
+def download_from_info(info, fmt, outtmpl, platform=None):
     """Download using an already-extracted info dict. Avoids a second
     webpage extract (faster, and far less likely to trip bot checks)."""
     opts = {
@@ -173,6 +213,8 @@ def download_from_info(info, fmt, outtmpl):
         "merge_output_format": "mp4", "overwrites": True,
         "concurrent_fragment_downloads": 4,
     }
+    if platform == "YouTube":
+        youtube_opts(opts)
     with yt_dlp.YoutubeDL(opts) as ydl:
         ydl.process_ie_result(copy.deepcopy(info), download=True)
 
@@ -345,7 +387,7 @@ def info_raw_get(key):
     return None
 
 
-def payload_from_info(info, platform):
+def payload_from_info(info, platform, url=""):
     duration = info.get("duration")
     if duration and duration > MAX_DURATION:
         raise ValueError("Ye video 2 ghantay se lambi hai. Chhoti video chuno.")
@@ -355,6 +397,17 @@ def payload_from_info(info, platform):
     thumb = info.get("thumbnail")
     if not thumb and info.get("thumbnails"):
         thumb = info["thumbnails"][-1].get("url")
+    width = info.get("width")
+    height = info.get("height")
+    if not width or not height:
+        best = max(qualities, key=lambda q: (q.get("width") or 0) * (q.get("height") or 0),
+                   default={})
+        width = width or best.get("width")
+        height = height or best.get("height")
+    is_vertical = bool(width and height and height > width)
+    is_short = bool(is_vertical and (
+        "/shorts/" in (url or "") or platform in ("TikTok", "Instagram")
+        or (duration and duration <= 180)))
     return {
         "platform": platform,
         "title": info.get("title") or "Untitled video",
@@ -363,6 +416,11 @@ def payload_from_info(info, platform):
         "uploader": info.get("uploader") or info.get("channel") or "",
         "hashtags": extract_hashtags(info),
         "qualities": qualities,
+        "width": width,
+        "height": height,
+        "is_vertical": is_vertical,
+        "is_short": is_short,
+        "video_id": info.get("id") or "",
     }
 
 
@@ -384,7 +442,7 @@ def info_payload(url, platform_hint=None):
         raise ValueError(friendly_error(e, platform))
     if not info:
         raise ValueError(friendly_error(RuntimeError("no video"), platform))
-    payload = payload_from_info(info, platform)
+    payload = payload_from_info(info, platform, url)
     info_cache_put(key, payload, raw=info)
     payload = copy.deepcopy(payload)
     payload["cached"] = False
@@ -449,7 +507,7 @@ def prepare_download(url, format_id):
                 raise ValueError(friendly_error(e, platform))
             if not info:
                 raise ValueError(friendly_error(RuntimeError("no video"), platform))
-            payload = payload_from_info(info, platform)
+            payload = payload_from_info(info, platform, url)
             info_cache_put(key, payload, raw=info)
             raw = info
         chosen = [q for q in payload["qualities"]
@@ -463,7 +521,8 @@ def prepare_download(url, format_id):
                 f"{MAX_SIZE_MB} MB limit se zyada. Chhoti quality chuno.")
         fmt = selector_for(platform, format_id, chosen[0].get("has_audio"))
         try:
-            download_from_info(raw, fmt, os.path.join(tmp, "video.%(ext)s"))
+            download_from_info(raw, fmt, os.path.join(tmp, "video.%(ext)s"),
+                               platform=platform)
         except Exception as e:
             print("prepare download error:", platform, e, flush=True)
             raise ValueError(friendly_error(e, platform))
@@ -652,7 +711,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({
                 "ok": True, "version": VERSION, "yt_dlp": YT_DLP_VERSION,
                 "info_cache": cache_n, "prepared": prepared_n,
-                "prepare_active": active, "prepare_slots": PREPARE_SLOTS})
+                "prepare_active": active, "prepare_slots": PREPARE_SLOTS,
+                "pot": pot_available()})
         if parsed.path == "/api/download":
             return self.handle_download(urllib.parse.parse_qs(parsed.query))
         if parsed.path == "/api/file":

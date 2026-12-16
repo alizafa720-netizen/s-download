@@ -129,12 +129,23 @@
     border-radius:28px;padding:24px;backdrop-filter:blur(14px);box-shadow:0 26px 60px rgba(0,0,0,.5);text-align:left}
   .result.on{display:block;animation:up .35s ease}
   @keyframes up{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
-  .result-top{display:grid;grid-template-columns:340px 1fr;gap:24px}
-  .thumb{position:relative;border-radius:18px;overflow:hidden;background:#1a1a33;aspect-ratio:16/10}
-  body[data-theme="tiktok"] .thumb,body[data-theme="instagram"] .thumb{aspect-ratio:4/5;max-height:420px}
-  .thumb img{width:100%;height:100%;object-fit:cover;display:block}
-  .thumb .plat{position:absolute;top:10px;right:10px;padding:5px 13px;border-radius:99px;font-size:12.5px;font-weight:800;color:#fff}
-  .thumb .dur{position:absolute;left:10px;bottom:10px;padding:4px 11px;border-radius:9px;background:rgba(0,0,0,.75);font-size:13px;font-weight:700}
+  /* Shorts-style side box: preview box on the side, everything else
+     (title, hashtags, quality, Download) beside it in the same card. */
+  .result-layout{display:grid;grid-template-columns:340px 1fr;gap:24px;align-items:start}
+  .result.portrait .result-layout{grid-template-columns:252px 1fr}
+  .preview-box{position:relative;border-radius:20px;overflow:hidden;background:#000;
+    aspect-ratio:16/9;border:1.5px solid var(--line);box-shadow:0 18px 44px rgba(0,0,0,.55)}
+  .result.portrait .preview-box{aspect-ratio:9/16}
+  .preview-box img{width:100%;height:100%;object-fit:cover;display:block}
+  .preview-box iframe{position:absolute;inset:0;width:100%;height:100%;border:0}
+  .preview-box .plat{position:absolute;top:10px;right:10px;padding:5px 13px;border-radius:99px;font-size:12.5px;font-weight:800;color:#fff;z-index:2}
+  .preview-box .dur{position:absolute;left:10px;bottom:10px;padding:4px 11px;border-radius:9px;background:rgba(0,0,0,.75);font-size:13px;font-weight:700;z-index:2}
+  .play-btn{position:absolute;inset:0;margin:auto;width:64px;height:64px;border-radius:50%;
+    border:0;cursor:pointer;background:rgba(0,0,0,.55);color:#fff;font-size:26px;
+    display:grid;place-items:center;backdrop-filter:blur(4px);transition:.18s;z-index:2}
+  .play-btn:hover{background:var(--grad);transform:scale(1.07)}
+  .play-btn[hidden]{display:none}
+  .result-side{min-width:0}
   .r-title{font-size:clamp(19px,3.4vw,25px);font-weight:800;line-height:1.3;word-break:break-word}
   .r-meta{color:var(--muted);margin-top:8px;font-size:14.5px}
   .tags{display:flex;flex-wrap:wrap;gap:8px;margin-top:16px}
@@ -184,10 +195,18 @@
     .paste-btn{flex:1}
     #getBtn{flex:2}
     .guide{padding:18px}
-    .result{padding:17px;border-radius:24px}
-    .result-top{grid-template-columns:1fr;gap:17px}
-    body[data-theme="tiktok"] .thumb,body[data-theme="instagram"] .thumb{aspect-ratio:16/10}
-    .qualities{grid-template-columns:1fr 1fr}
+    .result{padding:15px;border-radius:24px}
+    /* Side box stays beside the details even on mobile (compact). */
+    .result-layout{grid-template-columns:148px 1fr;gap:14px}
+    .result.portrait .result-layout{grid-template-columns:122px 1fr}
+    .preview-box{border-radius:15px}
+    .play-btn{width:46px;height:46px;font-size:19px}
+    .r-title{font-size:17px}
+    .qualities{grid-template-columns:1fr 1fr;gap:8px}
+    .q{padding:11px 12px;border-radius:14px}
+    .q .ql{font-size:16px}
+    .q .qs{font-size:12px}
+    .dl{padding:15px;font-size:16.5px}
     .features{grid-template-columns:1fr 1fr}
     .feat{flex-direction:column;text-align:center;padding:16px 10px}
     .copy-row .ghost{flex:1}
@@ -256,13 +275,14 @@
     </div>
 
     <div class="result" id="result">
-      <div class="result-top">
-        <div class="thumb">
+      <div class="result-layout">
+        <div class="preview-box" id="previewBox">
           <img id="thumb" alt="Video thumbnail">
           <span class="plat" id="platBadge"></span>
           <span class="dur" id="durBadge"></span>
+          <button class="play-btn" id="playBtn" type="button" hidden aria-label="Video chalao">▶</button>
         </div>
-        <div>
+        <div class="result-side">
           <div class="r-title" id="rTitle"></div>
           <div class="r-meta" id="rMeta"></div>
           <div class="tags" id="tags"></div>
@@ -270,15 +290,15 @@
             <button class="ghost" id="copyTitle" type="button">Copy title</button>
             <button class="ghost" id="copyTags" type="button">Copy hashtags</button>
           </div>
+          <div class="q-head">
+            <b>Quality chuno</b>
+            <small>Sirf wahi qualities jo is video mein asal mein hain — har ek ke MB ke saath</small>
+          </div>
+          <div class="qualities" id="qualities"></div>
+          <button class="btn dl" id="dlBtn" type="button" disabled>Download MP4 ↓</button>
+          <div class="dl-note" id="dlNote"></div>
         </div>
       </div>
-      <div class="q-head">
-        <b>Quality chuno</b>
-        <small>Sirf wahi qualities jo is video mein asal mein hain — har ek ke MB ke saath</small>
-      </div>
-      <div class="qualities" id="qualities"></div>
-      <button class="btn dl" id="dlBtn" type="button" disabled>Download MP4 ↓</button>
-      <div class="dl-note" id="dlNote"></div>
     </div>
 
     <div class="guide" id="guide">
@@ -491,8 +511,36 @@ async function getVideo(){
 }
 $("getBtn").addEventListener("click", getVideo);
 
+function youtubeId(d){
+  if (d.video_id && /^[\w-]{6,20}$/.test(d.video_id)) return d.video_id;
+  const m = (current && current.url || "").match(
+    /(?:youtube\.com\/(?:watch\?[^#]*v=|shorts\/|embed\/|live\/)|youtu\.be\/)([\w-]{6,20})/);
+  return m ? m[1] : "";
+}
+
 function render(d){
   setTab(TAB_OF[d.platform] || "all");
+  /* Shorts-style side box: portrait 9:16 for vertical videos
+     (Shorts/TikTok/Reels), 16:9 for landscape — same for all platforms. */
+  const best = (d.qualities || [])[0] || {};
+  const vertical = d.is_vertical != null ? d.is_vertical
+    : ((d.height || best.height || 0) > (d.width || best.width || 0));
+  result.classList.toggle("portrait", !!vertical);
+  result.classList.toggle("landscape", !vertical);
+  const box0 = $("previewBox");
+  box0.querySelectorAll("iframe").forEach(f => f.remove());
+  const playBtn = $("playBtn");
+  const ytId = d.platform === "YouTube" ? youtubeId(d) : "";
+  playBtn.hidden = !ytId;
+  playBtn.onclick = ytId ? () => {
+    const f = document.createElement("iframe");
+    f.src = "https://www.youtube-nocookie.com/embed/" + ytId +
+            "?autoplay=1&rel=0&playsinline=1";
+    f.allow = "autoplay; encrypted-media; picture-in-picture";
+    f.allowFullscreen = true;
+    box0.appendChild(f);
+    playBtn.hidden = true;
+  } : null;
   const thumb = $("thumb");
   if (d.thumbnail) { thumb.src = d.thumbnail; thumb.style.display = ""; }
   else thumb.style.display = "none";
