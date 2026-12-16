@@ -56,6 +56,16 @@ VERSION = "3"
 # or down, extraction proceeds exactly as before. NOTE: a PO token does
 # not guarantee bypassing IP-based bot checks on flagged datacenter IPs.
 POT_BASE_URL = os.environ.get("POT_BASE_URL", "http://127.0.0.1:4416").rstrip("/")
+# YouTube player clients tried (in order) when the PO provider is up.
+# mweb first (upstream bgutil recommends it for GVS PO tokens); the rest
+# are fallbacks if mweb is bot-walled. Override on Railway via env var
+# YT_PLAYER_CLIENTS="mweb,tv,..." without a code change.
+YT_PLAYER_CLIENTS = [c.strip() for c in os.environ.get(
+    "YT_PLAYER_CLIENTS", "mweb,tv,web_safari,android_vr,ios").split(",")
+    if c.strip()]
+# YT_DEBUG=1 -> yt-dlp verbose to stderr (toggle in Railway variables to
+# see the real extraction error in deploy logs). Default off.
+YT_DEBUG = os.environ.get("YT_DEBUG", "").strip() in ("1", "true", "yes")
 _POT_STATE = {"ok": False, "checked": 0.0}
 _POT_LOCK = threading.Lock()
 
@@ -78,17 +88,39 @@ def pot_available():
     return ok
 
 
-def youtube_opts(opts):
-    """Add PO-token provider args for YouTube when the provider is up."""
-    if pot_available():
+def youtube_opts(opts, use_pot=True):
+    """Add PO-token provider args for YouTube when the provider is up.
+
+    Returns True if PO-token args were added (so callers can retry
+    plain if the PO path itself fails with a bot check)."""
+    if use_pot and pot_available():
         opts["extractor_args"] = {
             "youtubepot-bgutilhttp": {"base_url": [POT_BASE_URL]},
-            "youtube": {"player_client": ["mweb", "tv", "web_safari"]},
+            "youtube": {"player_client": list(YT_PLAYER_CLIENTS)},
         }
         node = shutil.which("node")
         if node:
             opts["js_runtimes"] = {"node": {"path": node}}
-    return opts
+        return True
+    return False
+
+
+def base_opts():
+    """Shared yt-dlp opts for every platform/extraction."""
+    return {
+        "quiet": not YT_DEBUG, "no_warnings": not YT_DEBUG,
+        "verbose": YT_DEBUG, "noplaylist": True,
+        "socket_timeout": 30, "retries": 3, "fragment_retries": 3,
+        "http_chunk_size": 10 * 1024 * 1024,
+        # Force IPv4: some datacenter IPv6 egress ranges are flagged by
+        # YouTube sooner; harmless for the other platforms.
+        "source_address": "0.0.0.0",
+    }
+
+
+def is_bot_check(exc):
+    msg = str(exc).lower()
+    return "not a bot" in msg or "confirm you" in msg
 
 ALLOWED_HOSTS = {
     "tiktok.com": "TikTok",
@@ -143,7 +175,7 @@ def normalize_url(url):
 
 def friendly_error(exc, platform=None):
     msg = str(exc).lower()
-    if "not a bot" in msg or "confirm you" in msg:
+    if is_bot_check(exc):
         name = platform or "Platform"
         return (f"{name} server ko abhi rok raha hai (bot check). "
                 "Thodi der baad dobara try karo.")
@@ -174,22 +206,20 @@ def friendly_error(exc, platform=None):
     return "Video nahi mil saki. Link check karke dobara try karo."
 
 
-def extract(url, platform=None, download=False, outtmpl=None, fmt=None):
-    opts = {
-        "quiet": True, "no_warnings": True, "noplaylist": True,
-        "socket_timeout": 30, "retries": 3, "fragment_retries": 3,
-        "nocheckcertificate": False,
-        "http_chunk_size": 10 * 1024 * 1024,
-    }
+def _extract_once(url, platform, download, outtmpl, fmt, use_pot):
+    """One extraction attempt. Returns (info, pot_was_used)."""
+    opts = base_opts()
+    opts["nocheckcertificate"] = False
     if download:
         opts.update({"format": fmt, "outtmpl": outtmpl,
                      "merge_output_format": "mp4", "overwrites": True,
                      "concurrent_fragment_downloads": 4})
+    pot_used = False
     if platform == "YouTube":
         # Prefer formats with real filesizes where YouTube offers them;
         # the quality ladder itself comes from the actual format list.
         opts["youtube_include_dash_manifest"] = True
-        youtube_opts(opts)
+        pot_used = youtube_opts(opts, use_pot=use_pot)
     with yt_dlp.YoutubeDL(opts) as ydl:
         # process=False: keep the raw format list untouched so the exact
         # quality the user picks can be downloaded later from this same
@@ -199,20 +229,35 @@ def extract(url, platform=None, download=False, outtmpl=None, fmt=None):
         entries = [e for e in info["entries"] if e]
         if entries:
             info = entries[0]
-    return info
+    return info, pot_used
+
+
+def extract(url, platform=None, download=False, outtmpl=None, fmt=None):
+    try:
+        info, _ = _extract_once(url, platform, download, outtmpl, fmt,
+                                use_pot=True)
+        return info
+    except Exception as exc:
+        # If the PO-token path itself fails with a bot check (e.g. token
+        # generation failing on the host), retry ONCE plain — default
+        # clients, no PO args — which is the path that works on a clean
+        # IP. Other errors are not retried. Max 2 YouTube calls/request.
+        if platform == "YouTube" and is_bot_check(exc) and pot_available():
+            info, _ = _extract_once(url, platform, download, outtmpl, fmt,
+                                    use_pot=False)
+            return info
+        raise
 
 
 def download_from_info(info, fmt, outtmpl, platform=None):
     """Download using an already-extracted info dict. Avoids a second
     webpage extract (faster, and far less likely to trip bot checks)."""
-    opts = {
-        "quiet": True, "no_warnings": True, "noplaylist": True,
-        "socket_timeout": 30, "retries": 3, "fragment_retries": 3,
-        "http_chunk_size": 10 * 1024 * 1024,
+    opts = base_opts()
+    opts.update({
         "format": fmt, "outtmpl": outtmpl,
         "merge_output_format": "mp4", "overwrites": True,
         "concurrent_fragment_downloads": 4,
-    }
+    })
     if platform == "YouTube":
         youtube_opts(opts)
     with yt_dlp.YoutubeDL(opts) as ydl:

@@ -135,10 +135,16 @@ not a bot". The backend runs a local **bgutil PO-token provider**
 only, never exposed) and waits for `/ping`; the backend starts regardless
 if it fails. When the provider answers `$POT_BASE_URL/ping` (default
 `http://127.0.0.1:4416`), YouTube extraction passes the provider base URL
-+ `player_client=mweb,tv,web_safari` and the Node JS runtime;
++ `player_client=mweb,tv,web_safari,android_vr,ios` (mweb first per
+upstream; override via env `YT_PLAYER_CLIENTS`) and the Node JS runtime;
 `/api/health` reports `"pot": true/false`. When the provider is
 absent/down, extraction proceeds as before and the friendly in-site
-error is shown — never a black code page.
+error is shown — never a black code page. If the PO path itself fails
+with a bot check, extraction retries **once** plain (default clients, no
+PO args) before erroring — max 2 YouTube calls per request. All yt-dlp
+calls force IPv4 (`source_address=0.0.0.0`); env `YT_DEBUG=1` turns on
+yt-dlp verbose logging to stderr for diagnosing extraction failures in
+Railway logs (default off).
 
 **Honest limit:** upstream itself notes a PO token does **not** bypass
 IP-based login restrictions; on a flagged IP YouTube may still demand
