@@ -3,68 +3,118 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>S Download — Video Downloader</title>
-<meta name="description" content="Paste a TikTok, YouTube, Instagram or Facebook link. Get the video, its title and its hashtags, in the quality it was uploaded.">
+<title>S Download — TikTok, YouTube, Instagram, Facebook Video Downloader</title>
+<meta name="description" content="Har platform ka alag downloader: TikTok, YouTube, Instagram, Facebook. Link paste karo — title, hashtags aur asal quality MB ke saath download karo.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%237c3aed'/%3E%3Cstop offset='.52' stop-color='%23db2777'/%3E%3Cstop offset='1' stop-color='%23f97316'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='2' y='2' width='60' height='60' rx='16' fill='url(%23g)'/%3E%3Ctext x='30' y='44' font-family='Arial Black,Arial' font-size='36' font-weight='900' fill='white' text-anchor='middle'%3ES%3C/text%3E%3Ccircle cx='49' cy='49' r='12' fill='white'/%3E%3Cpath d='M49 42v9m0 0l-4-4m4 4l4-4M43 55h12' stroke='%23db2777' stroke-width='3.4' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 <style>
   *{margin:0;padding:0;box-sizing:border-box;-webkit-tap-highlight-color:transparent}
   :root{
     --grad:linear-gradient(92deg,#7c3aed,#db2777 52%,#f97316);
+    --accent:#f472b6;--accent2:#a78bfa;
+    --glow1:rgba(124,58,237,.55);--glow2:rgba(219,39,119,.5);
+    --glow3:rgba(29,78,216,.55);--glow4:rgba(154,52,18,.5);
     --glass:rgba(255,255,255,.07);--line:rgba(255,255,255,.16);
     --text:#fff;--muted:#c9c9e0;--dim:#9a9ab8;--card:rgba(14,14,32,.78);
+    --shadow:rgba(219,39,119,.42);
+  }
+  body[data-theme="tiktok"]{
+    --grad:linear-gradient(92deg,#25f4ee,#161823 55%,#fe2c55);
+    --accent:#25f4ee;--accent2:#fe2c55;
+    --glow1:rgba(37,244,238,.4);--glow2:rgba(254,44,85,.48);
+    --glow3:rgba(254,44,85,.3);--glow4:rgba(37,244,238,.3);
+    --card:rgba(10,10,16,.85);--shadow:rgba(254,44,85,.45);
+  }
+  body[data-theme="youtube"]{
+    --grad:linear-gradient(92deg,#ff0033,#c4001d 60%,#7a0013);
+    --accent:#ff4d6d;--accent2:#ff0033;
+    --glow1:rgba(255,0,51,.42);--glow2:rgba(120,0,20,.55);
+    --glow3:rgba(255,80,80,.28);--glow4:rgba(60,0,10,.6);
+    --card:rgba(18,8,12,.85);--shadow:rgba(255,0,51,.45);
+  }
+  body[data-theme="instagram"]{
+    --grad:linear-gradient(92deg,#833ab4,#fd1d1d 52%,#fcb045);
+    --accent:#fd1d7d;--accent2:#fcb045;
+    --glow1:rgba(131,58,180,.55);--glow2:rgba(253,29,29,.45);
+    --glow3:rgba(252,176,69,.38);--glow4:rgba(64,93,230,.45);
+    --card:rgba(22,10,28,.82);--shadow:rgba(253,29,93,.45);
+  }
+  body[data-theme="facebook"]{
+    --grad:linear-gradient(92deg,#1877f2,#0f5fd0 60%,#0a3d91);
+    --accent:#4da3ff;--accent2:#1877f2;
+    --glow1:rgba(24,119,242,.5);--glow2:rgba(10,61,145,.6);
+    --glow3:rgba(77,163,255,.35);--glow4:rgba(6,30,80,.65);
+    --card:rgba(8,16,36,.85);--shadow:rgba(24,119,242,.5);
   }
   body{
     font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:var(--text);
-    min-height:100vh;overflow-x:hidden;
+    min-height:100vh;overflow-x:hidden;transition:background .45s ease;
     background:
-      radial-gradient(700px 500px at 8% -5%,rgba(124,58,237,.55),transparent 60%),
-      radial-gradient(700px 520px at 95% -8%,rgba(219,39,119,.5),transparent 60%),
-      radial-gradient(650px 550px at 100% 105%,rgba(29,78,216,.55),transparent 60%),
-      radial-gradient(600px 500px at -5% 108%,rgba(154,52,18,.5),transparent 60%),
+      radial-gradient(700px 500px at 8% -5%,var(--glow1),transparent 60%),
+      radial-gradient(700px 520px at 95% -8%,var(--glow2),transparent 60%),
+      radial-gradient(650px 550px at 100% 105%,var(--glow3),transparent 60%),
+      radial-gradient(600px 500px at -5% 108%,var(--glow4),transparent 60%),
       #070714;
   }
   .wrap{max-width:1060px;margin:0 auto;padding:20px 18px 44px}
-  /* nav */
+  /* nav + logo */
   nav{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
-  .logo{display:flex;align-items:center;gap:12px}
-  .logo-mark{width:52px;height:52px;border-radius:15px;background:var(--grad);display:grid;place-items:center;
-    font-size:28px;font-weight:800;position:relative;box-shadow:0 10px 28px rgba(219,39,119,.45)}
-  .logo-mark span{position:absolute;right:-5px;bottom:-5px;width:20px;height:20px;border-radius:50%;
-    background:#fff;color:#db2777;font-size:12px;display:grid;place-items:center;font-weight:900}
-  .logo b{font-size:23px;letter-spacing:.2px}
-  .logo small{display:block;color:var(--dim);font-size:10.5px;letter-spacing:2.2px;font-weight:700}
-  .pills{display:flex;gap:9px;flex-wrap:wrap}
-  .pill{display:flex;align-items:center;gap:8px;padding:9px 16px;border-radius:99px;background:var(--glass);
-    border:1px solid var(--line);font-weight:700;font-size:14.5px;transition:.2s}
-  .pill i{width:9px;height:9px;border-radius:50%;display:block}
-  .pill.active{background:rgba(255,255,255,.2);border-color:rgba(255,255,255,.55);transform:translateY(-1px)}
+  .logo{display:flex;align-items:center;gap:13px;text-decoration:none;color:#fff}
+  .logo svg{width:56px;height:56px;flex:none;filter:drop-shadow(0 12px 26px var(--shadow))}
+  .logo b{font-size:24px;letter-spacing:.2px;line-height:1.05}
+  .logo b .s{background:var(--grad);-webkit-background-clip:text;background-clip:text;color:transparent}
+  .logo small{display:block;color:var(--dim);font-size:10.5px;letter-spacing:2.4px;font-weight:700;margin-top:3px}
+  .nav-note{color:var(--muted);font-size:13.5px;font-weight:700}
+  /* platform tabs */
+  .tabs{display:flex;gap:9px;flex-wrap:wrap;justify-content:center;margin-top:26px}
+  .tab{display:flex;align-items:center;gap:9px;padding:11px 19px;border-radius:99px;cursor:pointer;
+    background:var(--glass);border:1.5px solid var(--line);color:#fff;font-family:inherit;
+    font-weight:800;font-size:15px;transition:.2s}
+  .tab .ic{width:24px;height:24px;border-radius:8px;display:grid;place-items:center;
+    font-size:14px;font-weight:900;color:#fff;flex:none}
+  .tab:hover{transform:translateY(-1px);border-color:rgba(255,255,255,.45)}
+  .tab.active{background:var(--grad);border-color:transparent;box-shadow:0 14px 32px var(--shadow)}
+  .tab[data-tab="all"] .ic{background:linear-gradient(135deg,#7c3aed,#f97316)}
+  .tab[data-tab="tiktok"] .ic{background:#000;border:1px solid #333;text-shadow:1.5px 0 #25f4ee,-1.5px 0 #fe2c55}
+  .tab[data-tab="youtube"] .ic{background:#ff0033;border-radius:7px}
+  .tab[data-tab="instagram"] .ic{background:linear-gradient(45deg,#feda75,#fa7e1e,#d62976,#962fbf,#4f5bd5)}
+  .tab[data-tab="facebook"] .ic{background:#1877f2;border-radius:50%}
   /* hero */
-  .hero{text-align:center;padding:44px 0 8px}
+  .hero{text-align:center;padding:36px 0 8px}
   .badge{display:inline-flex;align-items:center;gap:9px;padding:8px 18px;border-radius:99px;background:var(--glass);
     border:1px solid var(--line);font-size:12px;font-weight:800;letter-spacing:1.6px;color:#e8e8f5}
   .badge i{width:8px;height:8px;border-radius:50%;background:#4ade80;box-shadow:0 0 10px #4ade80}
-  h1{font-size:clamp(36px,7.2vw,68px);line-height:1.08;font-weight:900;letter-spacing:-.5px;margin:22px 0 14px}
-  h1 .grad{background:linear-gradient(92deg,#a78bfa,#f472b6 52%,#fb923c);
-    -webkit-background-clip:text;background-clip:text;color:transparent}
-  .sub{color:var(--muted);font-size:clamp(15px,2.6vw,19px);line-height:1.55;max-width:680px;margin:0 auto}
+  h1{font-size:clamp(34px,7vw,64px);line-height:1.1;font-weight:900;letter-spacing:-.5px;margin:22px 0 14px}
+  h1 .grad{background:var(--grad);-webkit-background-clip:text;background-clip:text;color:transparent;
+    filter:brightness(1.35) saturate(1.1)}
+  .sub{color:var(--muted);font-size:clamp(15px,2.6vw,19px);line-height:1.55;max-width:700px;margin:0 auto}
   /* search */
   .search{margin:32px auto 0;max-width:900px;display:flex;align-items:center;gap:10px;padding:9px;
     background:var(--card);border:1.5px solid rgba(255,255,255,.28);border-radius:99px;
-    box-shadow:0 22px 55px rgba(0,0,0,.5);backdrop-filter:blur(14px)}
-  .search:focus-within{border-color:#f472b6;box-shadow:0 22px 55px rgba(219,39,119,.35)}
-  .search .link-ic{margin-left:16px;color:#f472b6;font-size:19px;flex:none}
+    box-shadow:0 22px 55px rgba(0,0,0,.5);backdrop-filter:blur(14px);transition:border-color .3s,box-shadow .3s}
+  .search:focus-within{border-color:var(--accent);box-shadow:0 22px 55px var(--shadow)}
+  .search .link-ic{margin-left:16px;color:var(--accent);font-size:19px;flex:none}
   .search input{flex:1;min-width:0;background:none;border:0;outline:0;color:#fff;font-size:16.5px;padding:12px 2px}
   .search input::placeholder{color:var(--dim)}
   .btn{border:0;cursor:pointer;font-family:inherit;font-weight:800;color:#fff;background:var(--grad);
     border-radius:99px;padding:15px 30px;font-size:16.5px;transition:.18s;flex:none;
-    box-shadow:0 12px 30px rgba(219,39,119,.4)}
-  .btn:hover{transform:translateY(-1px);filter:brightness(1.08)}
+    box-shadow:0 12px 30px var(--shadow)}
+  .btn:hover{transform:translateY(-1px);filter:brightness(1.1)}
   .btn:active{transform:scale(.98)}
-  .btn:disabled{opacity:.45;cursor:not-allowed;transform:none;filter:grayscale(.4)}
+  .btn:disabled{opacity:.5;cursor:not-allowed;transform:none;filter:grayscale(.35)}
   .paste-btn{background:rgba(255,255,255,.12);border:1px solid var(--line);box-shadow:none;padding:13px 20px}
   .steps{display:flex;justify-content:center;gap:10px;flex-wrap:wrap;margin-top:20px;color:var(--muted);font-size:13.5px;font-weight:600}
   .steps span{display:flex;align-items:center;gap:8px}
-  .steps b{width:22px;height:22px;border-radius:50%;background:var(--grad);display:grid;place-items:center;font-size:12px;color:#fff}
+  .steps b{width:22px;height:22px;border-radius:50%;background:var(--grad);display:grid;place-items:center;font-size:12px;color:#fff;flex:none}
   .steps em{color:var(--dim);font-style:normal}
+  /* per-platform guide */
+  .guide{max-width:900px;margin:26px auto 0;text-align:left;background:var(--glass);
+    border:1px solid var(--line);border-radius:24px;padding:22px 24px;backdrop-filter:blur(10px)}
+  .guide h2{font-size:18px;margin-bottom:13px}
+  .guide h2 .grad{background:var(--grad);-webkit-background-clip:text;background-clip:text;color:transparent;filter:brightness(1.4)}
+  .guide ol{margin:0 0 13px 20px;color:var(--muted);line-height:1.75;font-size:15px}
+  .guide .tips{display:flex;flex-wrap:wrap;gap:8px}
+  .guide .tip{padding:7px 14px;border-radius:99px;border:1px solid var(--line);
+    background:rgba(255,255,255,.05);color:var(--muted);font-size:13px;font-weight:600}
   /* states */
   .msg{display:none;max-width:900px;margin:22px auto 0;padding:16px 20px;border-radius:18px;font-size:15.5px;line-height:1.5}
   .msg.error{display:block;background:rgba(220,38,38,.16);border:1px solid rgba(248,113,113,.5);color:#fecaca}
@@ -72,15 +122,16 @@
   .loading{display:none;max-width:900px;margin:26px auto 0;text-align:center;color:var(--muted);font-weight:600}
   .loading.on{display:block}
   .spinner{width:46px;height:46px;margin:0 auto 14px;border-radius:50%;
-    border:5px solid rgba(255,255,255,.15);border-top-color:#f472b6;animation:spin .8s linear infinite}
+    border:5px solid rgba(255,255,255,.15);border-top-color:var(--accent);animation:spin .8s linear infinite}
   @keyframes spin{to{transform:rotate(360deg)}}
   /* result */
-  .result{display:none;max-width:900px;margin:28px auto 0;background:var(--card);border:1px solid var(--line);
-    border-radius:28px;padding:24px;backdrop-filter:blur(14px);box-shadow:0 26px 60px rgba(0,0,0,.5)}
+  .result{display:none;max-width:900px;margin:28px auto 0;background:var(--card);border:1.5px solid var(--line);
+    border-radius:28px;padding:24px;backdrop-filter:blur(14px);box-shadow:0 26px 60px rgba(0,0,0,.5);text-align:left}
   .result.on{display:block;animation:up .35s ease}
   @keyframes up{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
   .result-top{display:grid;grid-template-columns:340px 1fr;gap:24px}
   .thumb{position:relative;border-radius:18px;overflow:hidden;background:#1a1a33;aspect-ratio:16/10}
+  body[data-theme="tiktok"] .thumb,body[data-theme="instagram"] .thumb{aspect-ratio:4/5;max-height:420px}
   .thumb img{width:100%;height:100%;object-fit:cover;display:block}
   .thumb .plat{position:absolute;top:10px;right:10px;padding:5px 13px;border-radius:99px;font-size:12.5px;font-weight:800;color:#fff}
   .thumb .dur{position:absolute;left:10px;bottom:10px;padding:4px 11px;border-radius:9px;background:rgba(0,0,0,.75);font-size:13px;font-weight:700}
@@ -104,34 +155,38 @@
   .q{cursor:pointer;font-family:inherit;text-align:left;color:#fff;background:rgba(255,255,255,.06);
     border:1.5px solid var(--line);border-radius:18px;padding:15px 17px;transition:.18s;position:relative}
   .q:hover{border-color:rgba(255,255,255,.45);transform:translateY(-1px)}
-  .q.sel{background:var(--grad);border-color:transparent;box-shadow:0 14px 32px rgba(219,39,119,.42)}
+  .q.sel{background:var(--grad);border-color:transparent;box-shadow:0 14px 32px var(--shadow)}
   .q .ql{font-size:20px;font-weight:900}
   .q .qs{color:var(--muted);font-size:13.5px;margin-top:3px;font-weight:600}
-  .q.sel .qs{color:rgba(255,255,255,.88)}
+  .q.sel .qs{color:rgba(255,255,255,.9)}
   .q .best{position:absolute;top:-9px;right:12px;background:#facc15;color:#422006;font-size:10.5px;
     font-weight:900;letter-spacing:.8px;padding:3px 9px;border-radius:99px}
   .dl{width:100%;margin-top:22px;padding:19px;font-size:19px;border-radius:20px}
   .dl-note{text-align:center;color:var(--dim);font-size:13px;margin-top:11px}
   /* features */
-  .features{display:grid;grid-template-columns:repeat(4,1fr);gap:13px;max-width:900px;margin:34px auto 0}
+  .features{display:grid;grid-template-columns:repeat(4,1fr);gap:13px;max-width:900px;margin:34px auto 0;text-align:left}
   .feat{background:var(--glass);border:1px solid var(--line);border-radius:20px;padding:18px;display:flex;gap:13px;align-items:center}
   .feat .ic{width:46px;height:46px;flex:none;border-radius:50%;background:rgba(255,255,255,.1);
-    display:grid;place-items:center;color:#f472b6;font-weight:900;font-size:16px}
+    display:grid;place-items:center;color:var(--accent);font-weight:900;font-size:16px}
   .feat b{font-size:15px;display:block}
   .feat small{color:var(--dim);font-size:12.5px}
   footer{text-align:center;color:var(--dim);font-size:13.5px;margin-top:34px;line-height:1.7}
   @media(max-width:760px){
     .wrap{padding:16px 14px 38px}
     nav{justify-content:center}
-    .pills{justify-content:center}
-    .hero{padding-top:30px}
+    .nav-note{display:none}
+    .tabs{gap:7px}
+    .tab{padding:10px 14px;font-size:14px}
+    .hero{padding-top:26px}
     .search{flex-wrap:wrap;border-radius:26px;padding:12px}
     .search .link-ic{display:none}
     .search input{flex:1 1 100%;padding:8px 6px 4px;font-size:16px}
     .paste-btn{flex:1}
     #getBtn{flex:2}
+    .guide{padding:18px}
     .result{padding:17px;border-radius:24px}
     .result-top{grid-template-columns:1fr;gap:17px}
+    body[data-theme="tiktok"] .thumb,body[data-theme="instagram"] .thumb{aspect-ratio:16/10}
     .qualities{grid-template-columns:1fr 1fr}
     .features{grid-template-columns:1fr 1fr}
     .feat{flex-direction:column;text-align:center;padding:16px 10px}
@@ -139,25 +194,49 @@
   }
 </style>
 </head>
-<body>
+<body data-theme="all">
 <div class="wrap">
   <nav>
-    <div class="logo">
-      <div class="logo-mark">S<span>↓</span></div>
-      <div><b>S Download</b><small>VIDEO DOWNLOADER</small></div>
-    </div>
-    <div class="pills" id="pills">
-      <div class="pill" data-plat="TikTok"><i style="background:#fff"></i>TikTok</div>
-      <div class="pill" data-plat="YouTube"><i style="background:#ff0033"></i>YouTube</div>
-      <div class="pill" data-plat="Instagram"><i style="background:#e1306c"></i>Instagram</div>
-      <div class="pill" data-plat="Facebook"><i style="background:#1877f2"></i>Facebook</div>
-    </div>
+    <a class="logo" href="#all" aria-label="S Download home">
+      <svg viewBox="0 0 64 64" role="img" aria-label="S Download logo">
+        <defs>
+          <linearGradient id="lg" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0" stop-color="#7c3aed"/>
+            <stop offset=".52" stop-color="#db2777"/>
+            <stop offset="1" stop-color="#f97316"/>
+          </linearGradient>
+          <linearGradient id="lg2" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" stop-color="#ffffff" stop-opacity=".38"/>
+            <stop offset=".55" stop-color="#ffffff" stop-opacity="0"/>
+          </linearGradient>
+        </defs>
+        <rect x="2" y="2" width="60" height="60" rx="17" fill="url(#lg)"/>
+        <rect x="2" y="2" width="60" height="60" rx="17" fill="url(#lg2)"/>
+        <path d="M14 22 L25 15 L14 30 Z" fill="#ffffff" opacity=".92"/>
+        <text x="33" y="45" font-family="Arial Black,Arial,sans-serif" font-size="37"
+              font-weight="900" fill="#ffffff" text-anchor="middle">S</text>
+        <circle cx="50" cy="50" r="12.5" fill="#ffffff"/>
+        <path d="M50 42.5v9.5m0 0l-4.2-4.2M50 52l4.2-4.2M43.5 56.5h13"
+              stroke="#db2777" stroke-width="3.6" fill="none"
+              stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <span><b><span class="s">S</span> Download</b><small>VIDEO DOWNLOADER</small></span>
+    </a>
+    <div class="nav-note">FREE • NO SIGN-UP • ORIGINAL QUALITY</div>
   </nav>
 
+  <div class="tabs" id="tabs" role="tablist">
+    <button class="tab active" data-tab="all" type="button"><span class="ic">S</span>All</button>
+    <button class="tab" data-tab="tiktok" type="button"><span class="ic">♪</span>TikTok</button>
+    <button class="tab" data-tab="youtube" type="button"><span class="ic">▶</span>YouTube</button>
+    <button class="tab" data-tab="instagram" type="button"><span class="ic">◎</span>Instagram</button>
+    <button class="tab" data-tab="facebook" type="button"><span class="ic">f</span>Facebook</button>
+  </div>
+
   <section class="hero">
-    <div class="badge"><i></i>FREE &nbsp;•&nbsp; NO SIGN-UP &nbsp;•&nbsp; ORIGINAL QUALITY</div>
-    <h1>Download any video.<br><span class="grad">Title + hashtags included.</span></h1>
-    <p class="sub">Paste a TikTok, YouTube, Instagram or Facebook link — get the video,
+    <div class="badge"><i></i><span id="badgeText">FREE • NO SIGN-UP • ORIGINAL QUALITY</span></div>
+    <h1 id="heroTitle">Download any video.<br><span class="grad">Title + hashtags included.</span></h1>
+    <p class="sub" id="heroSub">Paste a TikTok, YouTube, Instagram or Facebook link — get the video,
       its title and its hashtags, in the quality it was uploaded.</p>
 
     <div class="search">
@@ -168,16 +247,12 @@
       <button class="btn" id="getBtn" type="button">Get Video</button>
     </div>
 
-    <div class="steps">
-      <span><b>1</b> Link paste karo</span><em>→</em>
-      <span><b>2</b> Quality chuno</span><em>→</em>
-      <span><b>3</b> Download MP4</span>
-    </div>
+    <div class="steps" id="steps"></div>
 
     <div class="msg" id="msg"></div>
     <div class="loading" id="loading">
       <div class="spinner"></div>
-      Video ki maloomat la raha hoon... title, hashtags aur asal qualities check ho rahi hain.
+      <span id="loadingText">Video ki maloomat la raha hoon...</span>
     </div>
 
     <div class="result" id="result">
@@ -206,10 +281,16 @@
       <div class="dl-note" id="dlNote"></div>
     </div>
 
+    <div class="guide" id="guide">
+      <h2 id="guideTitle"></h2>
+      <ol id="guideSteps"></ol>
+      <div class="tips" id="guideTips"></div>
+    </div>
+
     <div class="features">
       <div class="feat"><div class="ic">HD</div><div><b>Original Quality</b><small>Jo quality hai, wahi</small></div></div>
       <div class="feat"><div class="ic">#</div><div><b>Title + Hashtags</b><small>Ek tap mein copy</small></div></div>
-      <div class="feat"><div class="ic">»</div><div><b>Super Fast</b><small>Seconds mein download</small></div></div>
+      <div class="feat"><div class="ic">»</div><div><b>Super Fast</b><small>Cache se foran jawab</small></div></div>
       <div class="feat"><div class="ic">M</div><div><b>Mobile Friendly</b><small>Phone par bhi asaan</small></div></div>
     </div>
   </section>
@@ -228,14 +309,118 @@ const API = window.API_BASE.replace(/\/$/, "");
 
 const $ = id => document.getElementById(id);
 const urlInput = $("url"), msg = $("msg"), loading = $("loading"), result = $("result");
-let current = null, selected = null;
+let current = null, selected = null, activeTab = "all";
 
-const PLAT_COLORS = {TikTok:"#111", YouTube:"#ff0033", Instagram:"#e1306c", Facebook:"#1877f2"};
+const PLAT_COLORS = {TikTok:"#000", YouTube:"#ff0033", Instagram:"#e1306c", Facebook:"#1877f2"};
+const TAB_OF = {TikTok:"tiktok", YouTube:"youtube", Instagram:"instagram", Facebook:"facebook"};
+
+/* Har platform ka alag hissa: apna style, apna tareeqa, apni tips. */
+const PLATFORMS = {
+  all: {
+    badge: "FREE • NO SIGN-UP • ORIGINAL QUALITY",
+    title: 'Download any video.<br><span class="grad">Title + hashtags included.</span>',
+    sub: "Paste a TikTok, YouTube, Instagram or Facebook link — get the video, its title and its hashtags, in the quality it was uploaded.",
+    placeholder: "Paste your video link here...",
+    steps: ["Link paste karo", "Quality chuno", "Download MP4"],
+    guideTitle: 'Har platform ka <span class="grad">alag downloader</span>',
+    guide: [
+      "Upar se apna platform chuno — TikTok, YouTube, Instagram ya Facebook — ya seedha link paste kar do, website khud pehchan legi.",
+      "Title aur hashtags saath ayenge, ek tap mein copy ho jayenge.",
+      "Quality ke option sirf utne hi ayenge jitne asal video mein hain, har ek ke MB size ke saath."
+    ],
+    tips: ["Sirf public videos", "Original quality", "Title + hashtags copy", "Mobile friendly"]
+  },
+  tiktok: {
+    badge: "TIKTOK DOWNLOADER • MP4 • HASHTAGS",
+    title: 'TikTok video download.<br><span class="grad">Title + hashtags ke saath.</span>',
+    sub: "TikTok app mein Share dabao, Copy link karo, aur yahan paste kar do. Video MP4 mein download hogi, caption ke hashtags bhi milenge.",
+    placeholder: "TikTok link paste karo — vm.tiktok.com/... ya tiktok.com/@user/video/...",
+    steps: ["TikTok mein Share → Copy link", "Yahan paste karo", "Download MP4"],
+    guideTitle: 'TikTok video <span class="grad">kaise download karein</span>',
+    guide: [
+      "TikTok app kholo, video par Share wala button dabao.",
+      "“Copy link” dabao — chhota vm.tiktok.com wala link bhi chalega.",
+      "Yahan paste karke Get Video dabao, phir Download MP4."
+    ],
+    tips: ["Portrait original quality", "Caption hashtags copy", "Sirf public videos", "Short link bhi chalta hai"]
+  },
+  youtube: {
+    badge: "YOUTUBE DOWNLOADER • HAR QUALITY • MB SIZE",
+    title: 'YouTube video download.<br><span class="grad">Har asal quality, MB ke saath.</span>',
+    sub: "YouTube link paste karo — jitni qualities asal video mein hain (144p se 4K tak jo bhi hai), sab MB size ke saath ayengi. Jo quality hai hi nahi, wo option nahi ayega.",
+    placeholder: "YouTube link paste karo — youtube.com/watch?v=... ya youtu.be/...",
+    steps: ["YouTube link copy karo", "Quality + MB dekho", "Download MP4"],
+    guideTitle: 'YouTube video <span class="grad">kaise download karein</span>',
+    guide: [
+      "YouTube par video kholo, Share → Copy link karo (Shorts ka link bhi chalta hai).",
+      "Yahan paste karo — title, hashtags aur saari asal qualities MB ke saath ayengi.",
+      "Apni quality chuno (BEST sab se achhi hai) aur Download MP4 dabao. Awaz video ke saath milegi."
+    ],
+    tips: ["144p–4K jo asal hai", "Har quality ka MB size", "Shorts bhi chalte hain", "Awaz saath milegi"]
+  },
+  instagram: {
+    badge: "INSTAGRAM DOWNLOADER • REELS + POSTS",
+    title: 'Instagram reel download.<br><span class="grad">Caption hashtags ke saath.</span>',
+    sub: "Public reel ya video post ka link paste karo. Title/caption aur hashtags milenge, video asal quality mein MP4 download hogi.",
+    placeholder: "Instagram link paste karo — instagram.com/reel/...",
+    steps: ["Reel par Share → Copy link", "Yahan paste karo", "Download MP4"],
+    guideTitle: 'Instagram reel <span class="grad">kaise download karein</span>',
+    guide: [
+      "Instagram par public reel/video kholo, Share (teer wala nishan) dabao.",
+      "“Copy link” karke yahan paste karo aur Get Video dabao.",
+      "Quality chuno aur Download MP4 dabao. Private account ki video nahi ayegi."
+    ],
+    tips: ["Reels + video posts", "Caption hashtags copy", "Sirf public account", "Original quality"]
+  },
+  facebook: {
+    badge: "FACEBOOK DOWNLOADER • HD / SD • REELS",
+    title: 'Facebook video download.<br><span class="grad">HD quality, MB ke saath.</span>',
+    sub: "Public Facebook video ya reel ka link paste karo. HD/SD jo quality asal mein hai wahi ayegi, MB size ke saath.",
+    placeholder: "Facebook link paste karo — facebook.com/.../videos/... ya fb.watch/...",
+    steps: ["Video par Share → Copy link", "Yahan paste karo", "Download MP4"],
+    guideTitle: 'Facebook video <span class="grad">kaise download karein</span>',
+    guide: [
+      "Facebook par public video/reel kholo, Share dabao aur link copy karo.",
+      "Yahan paste karo — title, hashtags aur HD/SD qualities MB ke saath ayengi.",
+      "Quality chuno aur Download MP4 dabao. Private/group-only video nahi ayegi."
+    ],
+    tips: ["HD / SD asal quality", "Reels bhi chalte hain", "fb.watch link bhi chalta hai", "Sirf public videos"]
+  }
+};
+
+function setTab(tab, pushHash = true){
+  if (!PLATFORMS[tab]) tab = "all";
+  activeTab = tab;
+  document.body.dataset.theme = tab;
+  document.querySelectorAll(".tab").forEach(el =>
+    el.classList.toggle("active", el.dataset.tab === tab));
+  const p = PLATFORMS[tab];
+  $("badgeText").textContent = p.badge;
+  $("heroTitle").innerHTML = p.title;
+  $("heroSub").textContent = p.sub;
+  urlInput.placeholder = p.placeholder;
+  $("steps").innerHTML = p.steps.map((s, i) =>
+    `<span><b>${i + 1}</b>${s}</span>`).join("<em>→</em>");
+  $("guideTitle").innerHTML = p.guideTitle;
+  $("guideSteps").innerHTML = p.guide.map(s => `<li>${s}</li>`).join("");
+  $("guideTips").innerHTML = p.tips.map(t => `<span class="tip">${t}</span>`).join("");
+  document.title = tab === "all"
+    ? "S Download — TikTok, YouTube, Instagram, Facebook Video Downloader"
+    : `S Download — ${tab[0].toUpperCase() + tab.slice(1)} Video Downloader`;
+  if (pushHash && location.hash !== "#" + tab)
+    history.replaceState(null, "", "#" + tab);
+}
+document.querySelectorAll(".tab").forEach(el =>
+  el.addEventListener("click", () => setTab(el.dataset.tab)));
+window.addEventListener("hashchange", () =>
+  setTab(location.hash.replace("#", "") || "all", false));
+setTab(location.hash.replace("#", "") || "all", false);
 
 function showMsg(text, kind){
   msg.textContent = text;
   msg.className = "msg " + kind;
-  if (kind === "ok") setTimeout(() => { msg.className = "msg"; }, 3500);
+  if (kind === "ok") setTimeout(() => { msg.className = "msg"; }, 4000);
+  msg.scrollIntoView({behavior: "smooth", block: "nearest"});
 }
 function hideMsg(){ msg.className = "msg"; }
 
@@ -249,8 +434,7 @@ function detectPlatform(u){
 }
 urlInput.addEventListener("input", () => {
   const p = detectPlatform(urlInput.value);
-  document.querySelectorAll(".pill").forEach(el =>
-    el.classList.toggle("active", el.dataset.plat === p));
+  if (p) setTab(TAB_OF[p]);   // link paste hotay hi usi platform ka hissa khul jata hai
 });
 urlInput.addEventListener("keydown", e => { if (e.key === "Enter") getVideo(); });
 
@@ -277,16 +461,20 @@ async function getVideo(){
   const url = urlInput.value.trim();
   hideMsg();
   if (!url) return showMsg("Pehle video ka link paste karo.", "error");
-  if (!detectPlatform(url))
+  const platform = detectPlatform(url);
+  if (!platform)
     return showMsg("Ye link TikTok, YouTube, Instagram ya Facebook ka nahi lag raha. Sahi link paste karo.", "error");
+  setTab(TAB_OF[platform]);
 
   $("getBtn").disabled = true;
+  $("loadingText").textContent =
+    `${platform} video ki maloomat la raha hoon... title, hashtags aur asal qualities check ho rahi hain.`;
   loading.classList.add("on");
   result.classList.remove("on");
   try {
     const res = await fetch(API + "/api/info", {
       method: "POST", headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({url})
+      body: JSON.stringify({url, platform})
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || "Video nahi mil saki. Dobara try karo.");
@@ -304,6 +492,7 @@ async function getVideo(){
 $("getBtn").addEventListener("click", getVideo);
 
 function render(d){
+  setTab(TAB_OF[d.platform] || "all");
   const thumb = $("thumb");
   if (d.thumbnail) { thumb.src = d.thumbnail; thumb.style.display = ""; }
   else thumb.style.display = "none";
@@ -346,7 +535,7 @@ function render(d){
       best.className = "best"; best.textContent = "BEST"; b.appendChild(best);
     }
     const l = document.createElement("div");
-    l.className = "ql"; l.textContent = q.label;
+    l.className = "ql"; l.textContent = q.label + (q.note ? " " + q.note : "");
     const s = document.createElement("div");
     s.className = "qs";
     const res = (q.width && q.height) ? `${q.width}×${q.height} • ` : "";
@@ -369,19 +558,42 @@ function selectQuality(q, btn){
   dl.disabled = false;
   dl.textContent = `Download MP4 ↓  ${q.label}` +
     (q.size_mb != null ? `  •  ${q.size_mb} MB` : "");
-  $("dlNote").textContent = "Download browser mein shuru hoga — wahan progress dikhega.";
+  $("dlNote").textContent = "Download dabane par video pehle server par tayyar hogi, phir download shuru hoga.";
 }
 
-$("dlBtn").addEventListener("click", () => {
+$("dlBtn").addEventListener("click", async () => {
   if (!current || !selected) return;
-  const a = document.createElement("a");
-  a.href = API + "/api/download?url=" + encodeURIComponent(current.url) +
-           "&format_id=" + encodeURIComponent(selected.format_id);
-  a.download = "";
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  showMsg("Download shuru ho raha hai. Bari video mein thoda time lag sakta hai — page band na karo.", "ok");
+  const dl = $("dlBtn");
+  const label = dl.textContent;
+  dl.disabled = true;
+  dl.textContent = "Video tayyar ho rahi hai... thoda intezar karo";
+  hideMsg();
+  try {
+    /* Prepare first: any error comes back here and is shown inside the
+       website — the user never lands on a raw black error page. */
+    const r = await fetch(API + "/api/prepare", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({url: current.url, format_id: selected.format_id,
+                            platform: current.platform})
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || !d.token) throw new Error(d.error || "Download nahi ho saka. Dobara try karo.");
+    const a = document.createElement("a");
+    a.href = API + "/api/file?token=" + encodeURIComponent(d.token);
+    a.download = d.filename || "video.mp4";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    showMsg("Download shuru ho gaya hai. Browser ki download list mein dekho.", "ok");
+  } catch (e) {
+    showMsg(e.message === "Failed to fetch"
+      ? "Server se rabta nahi ho raha. Thodi der baad dobara try karo."
+      : (e.message || "Download nahi ho saka. Dobara try karo."), "error");
+  } finally {
+    dl.disabled = false;
+    dl.textContent = label;
+  }
 });
 
 async function copyText(text, label){

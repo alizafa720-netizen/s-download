@@ -1,17 +1,35 @@
 #!/usr/bin/env python3
-"""S Download backend: serves the frontend + /api/info + /api/download.
+"""S Download backend v2: frontend + /api/info + /api/prepare + /api/file.
 
-Only public videos from TikTok / YouTube / Instagram / Facebook.
-Quality options come ONLY from the formats that actually exist for that
-video, each with its real/estimated MB size (null when unknown).
-No cookies, no login, no database.
+Per-platform handling for TikTok / YouTube / Instagram / Facebook.
+Only public videos. Quality options come ONLY from the formats that
+actually exist for that video, each with its real/estimated MB size
+(null when unknown). No cookies, no login, no database.
+
+Strength features (so many users at once stay smooth on a small server):
+- /api/info result cache (10 min) — repeat links answer instantly
+- prepared-download cache + in-flight de-duplication — the same
+  url+quality is downloaded once and reused, even under a rush
+- bounded concurrency for heavy prepare jobs (friendly 429 "busy"
+  instead of hanging), per-IP rate limit, keep-alive HTTP/1.1,
+  gzip static files, concurrent fragment downloads in yt-dlp
+
+Honest limit: this makes a small/free server handle a rush far better,
+but no code can make one free instance serve 1000 simultaneous heavy
+downloads at full speed — that needs paid, scaled-out hosting.
 """
+import copy
+import gzip
 import json
 import os
 import re
+import secrets
 import shutil
 import tempfile
+import threading
+import time
 import urllib.parse
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -23,6 +41,15 @@ PUBLIC = BASE / "public"
 PORT = int(os.environ.get("PORT", "8080"))
 MAX_DURATION = 2 * 60 * 60          # 2 hours
 MAX_SIZE_MB = 800
+VERSION = "2"
+
+INFO_CACHE_TTL = 10 * 60            # seconds
+INFO_CACHE_MAX = 500
+PREPARED_TTL = 30 * 60
+PREPARE_SLOTS = int(os.environ.get("PREPARE_SLOTS", "4"))
+PREPARE_WAIT = 10                   # seconds to wait for a slot before 429
+RATE_LIMIT = 30                     # info+prepare requests per IP per minute
+RATE_WINDOW = 60
 
 ALLOWED_HOSTS = {
     "tiktok.com": "TikTok",
@@ -42,7 +69,7 @@ MIME = {".html": "text/html; charset=utf-8", ".css": "text/css",
 def platform_for(url):
     """Return platform name if the URL host is allowed, else None."""
     try:
-        p = urllib.parse.urlparse(url.strip())
+        p = urllib.parse.urlparse((url or "").strip())
     except Exception:
         return None
     if p.scheme not in ("http", "https") or not p.hostname:
@@ -54,38 +81,100 @@ def platform_for(url):
     return None
 
 
-def friendly_error(exc):
+def normalize_url(url):
+    """Cache key: same video via share/tracking links hits the same entry."""
+    try:
+        p = urllib.parse.urlparse((url or "").strip())
+    except Exception:
+        return (url or "").strip()
+    host = (p.hostname or "").lower()
+    for prefix in ("www.", "m.", "vm.", "vt.", "web."):
+        if host.startswith(prefix):
+            host = host[len(prefix):]
+            break
+    path = p.path.rstrip("/") or "/"
+    # Keep only the query params that identify the video itself.
+    keep = {"v", "video_id", "reel", "story_fbid", "id"}
+    qs = [(k, v) for k, v in urllib.parse.parse_qsl(p.query) if k in keep]
+    if host == "youtu.be" and path != "/":
+        return f"youtube.com/watch?v={path[1:]}"
+    query = urllib.parse.urlencode(sorted(qs))
+    return host + path + (("?" + query) if query else "")
+
+
+def friendly_error(exc, platform=None):
     msg = str(exc).lower()
-    if any(k in msg for k in ("private", "login", "sign in", "cookies",
-                              "age", "members-only", "not available in your country")):
+    if "not a bot" in msg or "confirm you" in msg:
+        name = platform or "Platform"
+        return (f"{name} server ko abhi rok raha hai (bot check). "
+                "Thodi der baad dobara try karo.")
+    login_wall = any(k in msg for k in (
+        "private", "login", "sign in", "cookies", "age", "members-only",
+        "not available in your country", "checkpoint", "challenge_required",
+        "rate-limit reached", "empty media response"))
+    if login_wall:
+        if platform == "Instagram":
+            return ("Instagram login maang raha hai — sirf public reel/post "
+                    "download hogi. Link public hai to dobara try karo.")
+        if platform == "Facebook":
+            return ("Facebook login maang raha hai — sirf public video/reel "
+                    "download hogi. Link public hai to dobara try karo.")
+        if platform == "TikTok":
+            return ("Ye TikTok video private hai ya login maang rahi hai. "
+                    "Sirf public videos download hoti hain.")
         return ("This video is private or needs login. "
                 "Only public videos can be downloaded.")
     if any(k in msg for k in ("429", "403", "blocked", "bot", "captcha",
                               "too many requests", "rate")):
-        return ("The platform is blocking the server right now. "
-                "Please try again after some time.")
+        name = platform or "Platform"
+        return (f"{name} server ko abhi rok raha hai. "
+                "Thodi der baad dobara try karo.")
     if any(k in msg for k in ("unsupported url", "no video", "not a video",
                               "unable to extract", "404", "removed", "deleted")):
-        return "No video found at this link. Please check the link and try again."
-    return "Could not get this video. Please check the link and try again."
+        return "Is link par video nahi mili. Link check karke dobara try karo."
+    return "Video nahi mil saki. Link check karke dobara try karo."
 
 
-def extract(url, download=False, outtmpl=None, fmt=None):
+def extract(url, platform=None, download=False, outtmpl=None, fmt=None):
     opts = {
         "quiet": True, "no_warnings": True, "noplaylist": True,
-        "socket_timeout": 30, "retries": 2, "fragment_retries": 2,
+        "socket_timeout": 30, "retries": 3, "fragment_retries": 3,
         "nocheckcertificate": False,
+        "http_chunk_size": 10 * 1024 * 1024,
     }
     if download:
         opts.update({"format": fmt, "outtmpl": outtmpl,
-                     "merge_output_format": "mp4", "overwrites": True})
+                     "merge_output_format": "mp4", "overwrites": True,
+                     "concurrent_fragment_downloads": 4})
+    if platform == "YouTube":
+        # Prefer formats with real filesizes where YouTube offers them;
+        # the quality ladder itself comes from the actual format list.
+        opts["youtube_include_dash_manifest"] = True
     with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=download)
+        # process=False: keep the raw format list untouched so the exact
+        # quality the user picks can be downloaded later from this same
+        # info dict (process_ie_result) with no second webpage extract.
+        info = ydl.extract_info(url, download=False, process=False)
     if info and info.get("entries"):        # playlist slipped through: first item
         entries = [e for e in info["entries"] if e]
         if entries:
             info = entries[0]
     return info
+
+
+def download_from_info(info, fmt, outtmpl):
+    """Download using an already-extracted info dict. Avoids a second
+    webpage extract (faster, and far less likely to trip bot checks)."""
+    opts = {
+        "quiet": True, "no_warnings": True, "noplaylist": True,
+        "socket_timeout": 30, "retries": 3, "fragment_retries": 3,
+        "http_chunk_size": 10 * 1024 * 1024,
+        "format": fmt, "outtmpl": outtmpl,
+        "merge_output_format": "mp4", "overwrites": True,
+        "concurrent_fragment_downloads": 4,
+    }
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        ydl.process_ie_result(copy.deepcopy(info), download=True)
 
 
 def fmt_size_bytes(f, duration):
@@ -116,7 +205,13 @@ def best_audio(formats, duration):
     return best, size
 
 
-def build_qualities(info):
+def build_qualities(info, platform=None):
+    """Quality options ONLY from formats that actually exist for this video.
+
+    YouTube: full ladder, deduped by height. TikTok: actual formats,
+    portrait labelled by short side, no-watermark preferred when offered.
+    Instagram/Facebook: actual formats with HD/SD note when height known.
+    """
     formats = info.get("formats") or []
     duration = info.get("duration")
     _, audio_size = best_audio(formats, duration)
@@ -134,8 +229,12 @@ def build_qualities(info):
 
     def score(f):
         vcodec = (f.get("vcodec") or "").lower()
+        note = ((f.get("format_note") or "") + " " +
+                str(f.get("format_id") or "")).lower()
+        watermark_penalty = -5 if "watermark" in note else 0
         return (
-            1 if (f.get("protocol") or "https").startswith("http") else 0,  # direct https over HLS
+            watermark_penalty,
+            1 if (f.get("protocol") or "https").startswith("http") else 0,
             3 if f.get("ext") == "mp4" else 0,          # prefer mp4
             3 if vcodec.startswith(("avc", "h264")) else 0,  # prefer AVC
             1 if (f.get("filesize") or f.get("filesize_approx")) else 0,
@@ -157,18 +256,28 @@ def build_qualities(info):
     for key, f in by_key.items():
         w, h = f.get("width"), f.get("height")
         short = min(w, h) if (w and h) else (h or w)
+        has_audio = f.get("acodec") not in (None, "none")
         size = fmt_size_bytes(f, duration)
-        if size is not None and f.get("acodec") in (None, "none"):
+        if size is not None and not has_audio:
             # Video-only format: the download merges best audio, count it too.
             size = size + audio_size if audio_size else None
+        note = ""
+        if platform == "TikTok":
+            note = "Portrait" if (w and h and h > w) else "Original"
+        elif platform in ("Instagram", "Facebook") and short:
+            note = "HD" if short >= 720 else "SD"
         qualities.append({
             "label": f"{short}p" if short else "Original",
+            "note": note,
             "height": h, "width": w, "ext": "mp4",
             "size_mb": round(size / 1_000_000, 1) if size else None,
             "format_id": str(f["format_id"]),
+            "has_audio": has_audio,
             "_sort": short or 0,
         })
     qualities.sort(key=lambda q: q["_sort"], reverse=True)
+    if platform == "TikTok" and qualities and qualities[0]["note"] == "Portrait":
+        qualities[0]["note"] = "Original • Portrait"
     for q in qualities:
         del q["_sort"]
     return qualities
@@ -196,17 +305,51 @@ def extract_hashtags(info):
     return out[:30]
 
 
-def info_payload(url):
-    platform = platform_for(url)
-    if not platform:
-        raise ValueError("Only TikTok, YouTube, Instagram and Facebook links are supported.")
-    info = extract(url)
-    if not info:
-        raise RuntimeError("no video")
+# -- info cache -----------------------------------------------------------
+INFO_CACHE = {}
+INFO_RAW = {}   # normalized_url -> (expires, raw yt-dlp info dict)
+INFO_CACHE_LOCK = threading.Lock()
+
+
+def info_cache_get(key):
+    now = time.time()
+    with INFO_CACHE_LOCK:
+        entry = INFO_CACHE.get(key)
+        if entry and entry[0] > now:
+            return copy.deepcopy(entry[1])
+        if entry:
+            del INFO_CACHE[key]
+    return None
+
+
+def info_cache_put(key, payload, raw=None):
+    with INFO_CACHE_LOCK:
+        if len(INFO_CACHE) >= INFO_CACHE_MAX:
+            # drop the soonest-to-expire entries
+            for old in sorted(INFO_CACHE, key=lambda k: INFO_CACHE[k][0])[:50]:
+                del INFO_CACHE[old]
+                INFO_RAW.pop(old, None)
+        INFO_CACHE[key] = (time.time() + INFO_CACHE_TTL, copy.deepcopy(payload))
+        if raw is not None:
+            INFO_RAW[key] = (time.time() + INFO_CACHE_TTL, raw)
+
+
+def info_raw_get(key):
+    now = time.time()
+    with INFO_CACHE_LOCK:
+        entry = INFO_RAW.get(key)
+        if entry and entry[0] > now:
+            return copy.deepcopy(entry[1])
+        if entry:
+            del INFO_RAW[key]
+    return None
+
+
+def payload_from_info(info, platform):
     duration = info.get("duration")
     if duration and duration > MAX_DURATION:
-        raise ValueError("This video is longer than 2 hours. Please choose a shorter video.")
-    qualities = build_qualities(info)
+        raise ValueError("Ye video 2 ghantay se lambi hai. Chhoti video chuno.")
+    qualities = build_qualities(info, platform)
     if not qualities:
         raise RuntimeError("no video formats")
     thumb = info.get("thumbnail")
@@ -223,17 +366,245 @@ def info_payload(url):
     }
 
 
+def info_payload(url, platform_hint=None):
+    # The host decides the platform; a frontend hint never overrides it.
+    platform = platform_for(url)
+    if not platform:
+        raise ValueError(
+            "Sirf TikTok, YouTube, Instagram aur Facebook ke link chalte hain.")
+    key = normalize_url(url)
+    cached = info_cache_get(key)
+    if cached is not None:
+        cached["cached"] = True
+        return cached
+    try:
+        info = extract(url, platform=platform)
+    except Exception as e:
+        print("info error:", platform, e, flush=True)
+        raise ValueError(friendly_error(e, platform))
+    if not info:
+        raise ValueError(friendly_error(RuntimeError("no video"), platform))
+    payload = payload_from_info(info, platform)
+    info_cache_put(key, payload, raw=info)
+    payload = copy.deepcopy(payload)
+    payload["cached"] = False
+    return payload
+
+
 def safe_filename(title):
     name = re.sub(r"[^\w\- ]+", "", title or "video", flags=re.UNICODE).strip()
     name = re.sub(r"\s+", " ", name)[:80].strip() or "video"
     return name + ".mp4"
 
 
+# -- prepared downloads ---------------------------------------------------
+# The frontend first calls /api/prepare (errors come back as JSON and are
+# shown inside the website), then /api/file streams the ready MP4. This way
+# the user never lands on a raw black error/code page. A prepared file is
+# reusable by everyone asking for the same url+quality until it expires.
+PREPARED = {}                 # token -> entry
+PREPARED_BY_KEY = {}          # (normalized_url, format_id) -> token
+PREPARED_LOCK = threading.Lock()
+PREPARE_SEM = threading.BoundedSemaphore(PREPARE_SLOTS)
+PREPARE_ACTIVE = 0
+PREPARE_INFLIGHT = {}         # key -> {"event": Event, "token":, "error":}
+
+
+def cleanup_prepared():
+    now = time.time()
+    with PREPARED_LOCK:
+        expired = [t for t, v in PREPARED.items() if v["expires"] < now]
+        for t in expired:
+            entry = PREPARED.pop(t)
+            PREPARED_BY_KEY.pop(entry["key"], None)
+            shutil.rmtree(entry["dir"], ignore_errors=True)
+
+
+def selector_for(platform, format_id, has_audio):
+    if platform == "YouTube" or not has_audio:
+        return f"{format_id}+bestaudio[ext=m4a]/{format_id}+bestaudio/best[ext=mp4]/best"
+    # TikTok / Instagram / Facebook formats are normally already muxed.
+    return f"{format_id}/best[ext=mp4]/best"
+
+
+def prepare_download(url, format_id):
+    """Download + merge server-side. Returns (tmpdir, file, filename).
+    Raises ValueError with a user-friendly message on any failure."""
+    platform = platform_for(url)
+    if not platform:
+        raise ValueError(
+            "Sirf TikTok, YouTube, Instagram aur Facebook ke link chalte hain.")
+    if not re.fullmatch(r"[\w.\-]{1,64}", format_id or ""):
+        raise ValueError("Pehle quality chuno.")
+    tmp = tempfile.mkdtemp(prefix="sdownload-")
+    try:
+        key = normalize_url(url)
+        payload = info_cache_get(key)
+        raw = info_raw_get(key)
+        if payload is None or raw is None:
+            try:
+                info = extract(url, platform=platform)
+            except Exception as e:
+                print("prepare info error:", platform, e, flush=True)
+                raise ValueError(friendly_error(e, platform))
+            if not info:
+                raise ValueError(friendly_error(RuntimeError("no video"), platform))
+            payload = payload_from_info(info, platform)
+            info_cache_put(key, payload, raw=info)
+            raw = info
+        chosen = [q for q in payload["qualities"]
+                  if q["format_id"] == format_id]
+        if not chosen:
+            raise ValueError(
+                "Ye quality is video mein nahi hai. Link dobara fetch karo.")
+        if chosen[0]["size_mb"] and chosen[0]["size_mb"] > MAX_SIZE_MB:
+            raise ValueError(
+                f"Ye quality takreeban {chosen[0]['size_mb']} MB hai, "
+                f"{MAX_SIZE_MB} MB limit se zyada. Chhoti quality chuno.")
+        fmt = selector_for(platform, format_id, chosen[0].get("has_audio"))
+        try:
+            download_from_info(raw, fmt, os.path.join(tmp, "video.%(ext)s"))
+        except Exception as e:
+            print("prepare download error:", platform, e, flush=True)
+            raise ValueError(friendly_error(e, platform))
+        files = [p for p in Path(tmp).iterdir() if p.is_file()]
+        if not files:
+            raise ValueError("Download nahi ho saka. Dobara try karo.")
+        files.sort(key=lambda p: (p.suffix != ".mp4", -p.stat().st_size))
+        file = files[0]
+        if file.stat().st_size > MAX_SIZE_MB * 1_000_000:
+            raise ValueError(
+                f"Ye file {MAX_SIZE_MB} MB limit se bari hai. "
+                "Chhoti quality chuno.")
+        return tmp, file, safe_filename(payload.get("title"))
+    except ValueError:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    except Exception as e:
+        shutil.rmtree(tmp, ignore_errors=True)
+        print("prepare error:", e, flush=True)
+        raise ValueError(friendly_error(e, platform))
+
+
+class BusyError(ValueError):
+    pass
+
+
+def prepare_cached(url, format_id):
+    """Reuse / de-duplicate prepared downloads; bound heavy concurrency."""
+    global PREPARE_ACTIVE
+    cleanup_prepared()
+    key = (normalize_url(url), format_id)
+    while True:
+        with PREPARED_LOCK:
+            token = PREPARED_BY_KEY.get(key)
+            entry = PREPARED.get(token) if token else None
+            if entry and entry["expires"] > time.time():
+                return token, entry, True
+            flight = PREPARE_INFLIGHT.get(key)
+            if flight is None:
+                flight = {"event": threading.Event(), "token": None,
+                          "error": None}
+                PREPARE_INFLIGHT[key] = flight
+                leader = True
+            else:
+                leader = False
+        if not leader:
+            # Someone else is already preparing exactly this file: wait for
+            # them instead of downloading it again.
+            flight["event"].wait(timeout=600)
+            if flight["token"]:
+                with PREPARED_LOCK:
+                    entry = PREPARED.get(flight["token"])
+                if entry:
+                    return flight["token"], entry, True
+            if flight["error"]:
+                raise ValueError(flight["error"])
+            continue  # leader vanished without a result; retry as leader
+
+        try:
+            if not PREPARE_SEM.acquire(timeout=PREPARE_WAIT):
+                raise BusyError(
+                    "Server abhi busy hai — bohat log download kar rahe hain. "
+                    "Thoda intezar karke dobara try karo.")
+            with PREPARED_LOCK:
+                PREPARE_ACTIVE += 1
+            try:
+                tmp, file, filename = prepare_download(url, format_id)
+            finally:
+                with PREPARED_LOCK:
+                    PREPARE_ACTIVE -= 1
+                PREPARE_SEM.release()
+            token = secrets.token_urlsafe(24)
+            entry = {"dir": tmp, "file": str(file), "filename": filename,
+                     "key": key, "expires": time.time() + PREPARED_TTL,
+                     "size_mb": round(file.stat().st_size / 1_000_000, 1)}
+            with PREPARED_LOCK:
+                PREPARED[token] = entry
+                PREPARED_BY_KEY[key] = token
+            flight["token"] = token
+            return token, entry, False
+        except ValueError as e:
+            flight["error"] = str(e)
+            raise
+        finally:
+            with PREPARED_LOCK:
+                PREPARE_INFLIGHT.pop(key, None)
+            flight["event"].set()
+
+
+# -- per-IP rate limit ------------------------------------------------------
+RATE = {}
+RATE_LOCK = threading.Lock()
+
+
+def rate_ok(ip):
+    now = time.time()
+    with RATE_LOCK:
+        hits = RATE.setdefault(ip, deque())
+        while hits and hits[0] < now - RATE_WINDOW:
+            hits.popleft()
+        if len(hits) >= RATE_LIMIT:
+            return False
+        hits.append(now)
+        if len(RATE) > 10000:  # keep the table bounded
+            for old in [k for k, v in RATE.items() if not v][:1000]:
+                del RATE[old]
+        return True
+
+
+# -- static file cache (raw + gzipped) --------------------------------------
+STATIC_CACHE = {}
+STATIC_LOCK = threading.Lock()
+
+
+def static_bytes(target):
+    mtime = target.stat().st_mtime
+    with STATIC_LOCK:
+        hit = STATIC_CACHE.get(str(target))
+        if hit and hit[0] == mtime:
+            return hit[1], hit[2]
+    body = target.read_bytes()
+    gz = gzip.compress(body, compresslevel=6) if len(body) > 1024 else None
+    with STATIC_LOCK:
+        STATIC_CACHE[str(target)] = (mtime, body, gz)
+    return body, gz
+
+
 class Handler(BaseHTTPRequestHandler):
-    server_version = "SDownload/1.0"
+    server_version = "SDownload/2.0"
+    protocol_version = "HTTP/1.1"   # keep-alive; every reply sets a length
 
     def log_message(self, fmt, *args):
         print("%s %s" % (self.address_string(), fmt % args), flush=True)
+
+    def send_error(self, code, message=None, explain=None):
+        # Never a raw HTML/black error page — JSON the site can display.
+        try:
+            self.send_json({"error": "Request nahi ho saki. Dobara try karo."},
+                           code if 400 <= code < 600 else 500)
+        except Exception:
+            pass
 
     # -- helpers ---------------------------------------------------------
     def cors(self):
@@ -243,12 +614,22 @@ class Handler(BaseHTTPRequestHandler):
 
     def send_json(self, obj, status=200):
         body = json.dumps(obj).encode()
-        self.send_response(status)
-        self.cors()
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(status)
+            self.cors()
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def client_ip(self):
+        fwd = self.headers.get("X-Forwarded-For") or ""
+        if fwd:
+            return fwd.split(",")[0].strip()
+        return self.client_address[0]
 
     def do_OPTIONS(self):
         self.send_response(204)
@@ -256,34 +637,96 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
+    def do_HEAD(self):
+        self.do_GET()
+
     # -- routes ----------------------------------------------------------
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/api/health":
-            return self.send_json({"ok": True, "yt_dlp": YT_DLP_VERSION})
+            with INFO_CACHE_LOCK:
+                cache_n = len(INFO_CACHE)
+            with PREPARED_LOCK:
+                prepared_n = len(PREPARED)
+                active = PREPARE_ACTIVE
+            return self.send_json({
+                "ok": True, "version": VERSION, "yt_dlp": YT_DLP_VERSION,
+                "info_cache": cache_n, "prepared": prepared_n,
+                "prepare_active": active, "prepare_slots": PREPARE_SLOTS})
         if parsed.path == "/api/download":
             return self.handle_download(urllib.parse.parse_qs(parsed.query))
+        if parsed.path == "/api/file":
+            return self.handle_file(urllib.parse.parse_qs(parsed.query))
         return self.serve_static(parsed.path)
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path != "/api/info":
+        if parsed.path not in ("/api/info", "/api/prepare"):
             return self.send_json({"error": "Not found."}, 404)
+        if not rate_ok(self.client_ip()):
+            return self.send_json(
+                {"error": "Bohat zyada requests ho gayi hain. "
+                          "Ek minute baad dobara try karo."}, 429)
         try:
             length = min(int(self.headers.get("Content-Length") or 0), 65536)
             data = json.loads(self.rfile.read(length) or b"{}")
             url = str(data.get("url") or "").strip()
         except Exception:
-            return self.send_json({"error": "Please paste a valid video link."}, 400)
+            return self.send_json({"error": "Sahi video link paste karo."}, 400)
         if not url:
-            return self.send_json({"error": "Please paste a video link first."}, 400)
+            return self.send_json({"error": "Pehle video ka link paste karo."}, 400)
+        if parsed.path == "/api/prepare":
+            return self.handle_prepare(url, str(data.get("format_id") or "").strip())
         try:
-            return self.send_json(info_payload(url))
+            return self.send_json(info_payload(url, data.get("platform")))
         except ValueError as e:
             return self.send_json({"error": str(e)}, 400)
         except Exception as e:
             print("info error:", e, flush=True)
-            return self.send_json({"error": friendly_error(e)}, 502)
+            return self.send_json(
+                {"error": friendly_error(e, platform_for(url))}, 502)
+
+    def handle_prepare(self, url, format_id):
+        try:
+            token, entry, reused = prepare_cached(url, format_id)
+        except BusyError as e:
+            return self.send_json({"error": str(e)}, 429)
+        except ValueError as e:
+            return self.send_json({"error": str(e)}, 502)
+        return self.send_json({
+            "token": token, "filename": entry["filename"],
+            "size_mb": entry["size_mb"], "reused": reused})
+
+    def stream_file(self, file, filename):
+        size = Path(file).stat().st_size
+        self.send_response(200)
+        self.cors()
+        self.send_header("Content-Type", "video/mp4")
+        self.send_header("Content-Length", str(size))
+        self.send_header(
+            "Content-Disposition",
+            "attachment; filename=\"%s\"; filename*=UTF-8''%s"
+            % (filename.encode("ascii", "ignore").decode() or "video.mp4",
+               urllib.parse.quote(filename)))
+        self.end_headers()
+        if self.command == "HEAD":
+            return
+        with open(file, "rb") as fh:
+            shutil.copyfileobj(fh, self.wfile, length=1024 * 1024)
+
+    def handle_file(self, qs):
+        token = (qs.get("token") or [""])[0]
+        cleanup_prepared()
+        with PREPARED_LOCK:
+            entry = PREPARED.get(token)   # reusable until expiry, not popped
+        if not entry or entry["expires"] < time.time():
+            return self.send_json(
+                {"error": "Ye download expire ho gaya hai. "
+                          "Video dobara fetch karo."}, 410)
+        try:
+            self.stream_file(entry["file"], entry["filename"])
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def serve_static(self, path):
         rel = "index.html" if path in ("/", "") else urllib.parse.unquote(path).lstrip("/")
@@ -294,78 +737,49 @@ class Handler(BaseHTTPRequestHandler):
             target = PUBLIC / "index.html"
         if not target.is_file():
             return self.send_json({"error": "Frontend not found."}, 404)
-        body = target.read_bytes()
-        self.send_response(200)
-        self.cors()
-        self.send_header("Content-Type", MIME.get(target.suffix, "application/octet-stream"))
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-cache")
-        self.end_headers()
-        self.wfile.write(body)
-
-    def handle_download(self, qs):
-        url = (qs.get("url") or [""])[0].strip()
-        format_id = (qs.get("format_id") or [""])[0].strip()
-        if not platform_for(url):
-            return self.send_json(
-                {"error": "Only TikTok, YouTube, Instagram and Facebook links are supported."}, 400)
-        if not re.fullmatch(r"[\w.\-]{1,64}", format_id):
-            return self.send_json({"error": "Please choose a quality first."}, 400)
-
-        tmp = tempfile.mkdtemp(prefix="sdownload-")
+        body, gz = static_bytes(target)
+        use_gz = bool(gz) and "gzip" in (self.headers.get("Accept-Encoding") or "")
+        payload = gz if use_gz else body
         try:
-            info = extract(url)  # validate caps + get title before downloading
-            duration = info.get("duration")
-            if duration and duration > MAX_DURATION:
-                return self.send_json(
-                    {"error": "This video is longer than 2 hours. Please choose a shorter video."}, 400)
-            chosen = [q for q in build_qualities(info) if q["format_id"] == format_id]
-            if not chosen:
-                return self.send_json(
-                    {"error": "That quality is not available for this video. Please fetch the link again."}, 400)
-            if chosen[0]["size_mb"] and chosen[0]["size_mb"] > MAX_SIZE_MB:
-                return self.send_json(
-                    {"error": f"This quality is about {chosen[0]['size_mb']} MB, over the {MAX_SIZE_MB} MB limit. Please choose a smaller quality."}, 400)
-
-            selector = f"{format_id}+bestaudio[ext=m4a]/best[ext=mp4]/best"
-            extract(url, download=True,
-                    outtmpl=os.path.join(tmp, "video.%(ext)s"), fmt=selector)
-            files = [p for p in Path(tmp).iterdir() if p.is_file()]
-            if not files:
-                return self.send_json({"error": "Download failed. Please try again."}, 502)
-            # Prefer the merged mp4 if several files remain.
-            files.sort(key=lambda p: (p.suffix != ".mp4", -p.stat().st_size))
-            file = files[0]
-            size = file.stat().st_size
-            if size > MAX_SIZE_MB * 1_000_000:
-                return self.send_json(
-                    {"error": f"This file is over the {MAX_SIZE_MB} MB limit. Please choose a smaller quality."}, 400)
-
-            filename = safe_filename(info.get("title"))
             self.send_response(200)
             self.cors()
-            self.send_header("Content-Type", "video/mp4")
-            self.send_header("Content-Length", str(size))
-            self.send_header(
-                "Content-Disposition",
-                "attachment; filename=\"%s\"; filename*=UTF-8''%s"
-                % (filename.encode("ascii", "ignore").decode() or "video.mp4",
-                   urllib.parse.quote(filename)))
+            self.send_header("Content-Type",
+                             MIME.get(target.suffix, "application/octet-stream"))
+            if use_gz:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-cache")
             self.end_headers()
-            with open(file, "rb") as fh:
-                shutil.copyfileobj(fh, self.wfile, length=256 * 1024)
+            if self.command != "HEAD":
+                self.wfile.write(payload)
         except (BrokenPipeError, ConnectionResetError):
             pass
-        except Exception as e:
-            print("download error:", e, flush=True)
-            try:
-                return self.send_json({"error": friendly_error(e)}, 502)
-            except Exception:
-                pass
-        finally:
-            shutil.rmtree(tmp, ignore_errors=True)
+
+    def handle_download(self, qs):
+        # Legacy direct route, kept working via the same prepared cache.
+        url = (qs.get("url") or [""])[0].strip()
+        format_id = (qs.get("format_id") or [""])[0].strip()
+        try:
+            token, entry, _ = prepare_cached(url, format_id)
+        except BusyError as e:
+            return self.send_json({"error": str(e)}, 429)
+        except ValueError as e:
+            return self.send_json({"error": str(e)}, 502)
+        try:
+            self.stream_file(entry["file"], entry["filename"])
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 128
+    allow_reuse_address = True
 
 
 if __name__ == "__main__":
-    print(f"S Download listening on 0.0.0.0:{PORT} (yt-dlp {YT_DLP_VERSION})", flush=True)
-    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+    print(f"S Download v{VERSION} listening on 0.0.0.0:{PORT} "
+          f"(yt-dlp {YT_DLP_VERSION}, prepare slots {PREPARE_SLOTS})",
+          flush=True)
+    Server(("0.0.0.0", PORT), Handler).serve_forever()
