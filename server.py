@@ -43,14 +43,14 @@ PORT = int(os.environ.get("PORT", "8080"))
 MAX_DURATION = 2 * 60 * 60          # 2 hours
 MAX_SIZE_MB = 800
 
-INFO_CACHE_TTL = 10 * 60            # seconds
+INFO_CACHE_TTL = 30 * 60            # seconds
 INFO_CACHE_MAX = 500
 PREPARED_TTL = 30 * 60
 PREPARE_SLOTS = int(os.environ.get("PREPARE_SLOTS", "4"))
 PREPARE_WAIT = 10                   # seconds to wait for a slot before 429
 RATE_LIMIT = 30                     # info+prepare requests per IP per minute
 RATE_WINDOW = 60
-VERSION = "4"
+VERSION = "5"
 # Optional bgutil PO-token provider (separate local HTTP server). When it
 # answers /ping, YouTube extraction routes through it; when it is absent
 # or down, extraction proceeds exactly as before. NOTE: a PO token does
@@ -71,9 +71,9 @@ YT_DEBUG = os.environ.get("YT_DEBUG", "").strip() in ("1", "true", "yes")
 # default 1, 0 disables). Helps IP reputation over time; it does not
 # unblock an IP YouTube has already flagged.
 try:
-    YT_SLEEP_REQUESTS = max(0.0, float(os.environ.get("YT_SLEEP_REQUESTS", "1")))
+    YT_SLEEP_REQUESTS = max(0.0, float(os.environ.get("YT_SLEEP_REQUESTS", "0.2")))
 except ValueError:
-    YT_SLEEP_REQUESTS = 1.0
+    YT_SLEEP_REQUESTS = 0.2
 _POT_STATE = {"ok": False, "checked": 0.0}
 _POT_LOCK = threading.Lock()
 
@@ -110,8 +110,6 @@ def youtube_opts(opts, use_pot=True):
     # a hand-set UA mismatching the client would worsen bot score.
     if YT_SLEEP_REQUESTS > 0:
         opts["sleep_interval_requests"] = YT_SLEEP_REQUESTS
-    opts["sleep_interval"] = 1
-    opts["max_sleep_interval"] = 3
     if use_pot and pot_available():
         opts["extractor_args"] = {
             "youtubepot-bgutilhttp": {"base_url": [POT_BASE_URL]},
@@ -129,7 +127,7 @@ def base_opts():
     return {
         "quiet": not YT_DEBUG, "no_warnings": not YT_DEBUG,
         "verbose": YT_DEBUG, "noplaylist": True,
-        "socket_timeout": 30, "retries": 3, "fragment_retries": 3,
+        "socket_timeout": 20, "retries": 3, "fragment_retries": 3,
         "http_chunk_size": 10 * 1024 * 1024,
         # Force IPv4: some datacenter IPv6 egress ranges are flagged by
         # YouTube sooner; harmless for the other platforms.
@@ -232,7 +230,7 @@ def _extract_once(url, platform, download, outtmpl, fmt, use_pot):
     if download:
         opts.update({"format": fmt, "outtmpl": outtmpl,
                      "merge_output_format": "mp4", "overwrites": True,
-                     "concurrent_fragment_downloads": 4})
+                     "concurrent_fragment_downloads": 8})
     pot_used = False
     if platform == "YouTube":
         # Prefer formats with real filesizes where YouTube offers them;
@@ -275,7 +273,7 @@ def download_from_info(info, fmt, outtmpl, platform=None):
     opts.update({
         "format": fmt, "outtmpl": outtmpl,
         "merge_output_format": "mp4", "overwrites": True,
-        "concurrent_fragment_downloads": 4,
+        "concurrent_fragment_downloads": 8,
     })
     if platform == "YouTube":
         youtube_opts(opts)
