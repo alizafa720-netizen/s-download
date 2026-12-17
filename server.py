@@ -50,7 +50,7 @@ PREPARE_SLOTS = int(os.environ.get("PREPARE_SLOTS", "4"))
 PREPARE_WAIT = 10                   # seconds to wait for a slot before 429
 RATE_LIMIT = 30                     # info+prepare requests per IP per minute
 RATE_WINDOW = 60
-VERSION = "3"
+VERSION = "4"
 # Optional bgutil PO-token provider (separate local HTTP server). When it
 # answers /ping, YouTube extraction routes through it; when it is absent
 # or down, extraction proceeds exactly as before. NOTE: a PO token does
@@ -494,6 +494,10 @@ def info_payload(url, platform_hint=None):
     if not platform:
         raise ValueError(
             "Sirf TikTok, YouTube, Instagram aur Facebook ke link chalte hain.")
+    if platform_hint and platform_hint != platform:
+        raise ValueError(
+            f"Ye {platform} ka link hai, {platform_hint} walay hisse mein "
+            f"nahi chalega. {platform} wala hissa kholo.")
     key = normalize_url(url)
     cached = info_cache_get(key)
     if cached is not None:

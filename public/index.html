@@ -59,7 +59,7 @@
   /* nav + logo */
   nav{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
   .logo{display:flex;align-items:center;gap:13px;text-decoration:none;color:#fff}
-  .logo svg{width:56px;height:56px;flex:none;filter:drop-shadow(0 12px 26px var(--shadow))}
+  .logo svg{width:62px;height:62px;flex:none;filter:drop-shadow(0 12px 26px var(--shadow))}
   .logo b{font-size:24px;letter-spacing:.2px;line-height:1.05}
   .logo b .s{background:var(--grad);-webkit-background-clip:text;background-clip:text;color:transparent}
   .logo small{display:block;color:var(--dim);font-size:10.5px;letter-spacing:2.4px;font-weight:700;margin-top:3px}
@@ -213,31 +213,35 @@
   }
 </style>
 </head>
-<body data-theme="all">
+<body data-theme="youtube">
 <div class="wrap">
   <nav>
-    <a class="logo" href="#all" aria-label="S Download home">
+    <a class="logo" href="#youtube" aria-label="S Download home">
       <svg viewBox="0 0 64 64" role="img" aria-label="S Download logo">
         <defs>
           <linearGradient id="lg" x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0" stop-color="#7c3aed"/>
-            <stop offset=".52" stop-color="#db2777"/>
+            <stop offset="0" stop-color="#22d3ee"/>
+            <stop offset=".38" stop-color="#7c3aed"/>
+            <stop offset=".72" stop-color="#db2777"/>
             <stop offset="1" stop-color="#f97316"/>
           </linearGradient>
           <linearGradient id="lg2" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0" stop-color="#ffffff" stop-opacity=".38"/>
-            <stop offset=".55" stop-color="#ffffff" stop-opacity="0"/>
+            <stop offset="0" stop-color="#ffffff" stop-opacity=".45"/>
+            <stop offset=".5" stop-color="#ffffff" stop-opacity="0"/>
+          </linearGradient>
+          <linearGradient id="lg3" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0" stop-color="#ffffff"/>
+            <stop offset="1" stop-color="#ffe4f1"/>
           </linearGradient>
         </defs>
-        <rect x="2" y="2" width="60" height="60" rx="17" fill="url(#lg)"/>
-        <rect x="2" y="2" width="60" height="60" rx="17" fill="url(#lg2)"/>
-        <path d="M14 22 L25 15 L14 30 Z" fill="#ffffff" opacity=".92"/>
-        <text x="33" y="45" font-family="Arial Black,Arial,sans-serif" font-size="37"
-              font-weight="900" fill="#ffffff" text-anchor="middle">S</text>
-        <circle cx="50" cy="50" r="12.5" fill="#ffffff"/>
-        <path d="M50 42.5v9.5m0 0l-4.2-4.2M50 52l4.2-4.2M43.5 56.5h13"
-              stroke="#db2777" stroke-width="3.6" fill="none"
-              stroke-linecap="round" stroke-linejoin="round"/>
+        <rect x="2" y="2" width="60" height="60" rx="18" fill="url(#lg)"/>
+        <rect x="2" y="2" width="60" height="60" rx="18" fill="url(#lg2)"/>
+        <rect x="4.5" y="4.5" width="55" height="55" rx="15.5" fill="none" stroke="#ffffff" stroke-opacity=".35" stroke-width="1.6"/>
+        <path d="M42.5 15.5c-2.6-2.9-6.3-4.4-10.4-4.4-7 0-12.1 4.1-12.1 10.2 0 13.4 23.4 8.2 23.4 19.1 0 6.7-5.7 11.1-13.2 11.1-4.9 0-9.4-1.9-12.7-5.4" fill="none" stroke="url(#lg3)" stroke-width="7.2" stroke-linecap="round"/>
+        <path d="M32 24.5v13m0 0l-6-6m6 6l6-6" fill="none" stroke="#ffffff" stroke-width="5.4" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M20.5 49.5h23" stroke="#ffffff" stroke-width="5" stroke-linecap="round"/>
+        <circle cx="50" cy="14" r="4.6" fill="#ffffff"/>
+        <path d="M48.6 11.8l4 2.2-4 2.2z" fill="#db2777"/>
       </svg>
       <span><b><span class="s">S</span> Download</b><small>VIDEO DOWNLOADER</small></span>
     </a>
@@ -245,7 +249,6 @@
   </nav>
 
   <div class="tabs" id="tabs" role="tablist">
-    <button class="tab active" data-tab="all" type="button"><span class="ic">S</span>All</button>
     <button class="tab" data-tab="tiktok" type="button"><span class="ic">♪</span>TikTok</button>
     <button class="tab" data-tab="youtube" type="button"><span class="ic">▶</span>YouTube</button>
     <button class="tab" data-tab="instagram" type="button"><span class="ic">◎</span>Instagram</button>
@@ -329,7 +332,7 @@ const API = window.API_BASE.replace(/\/$/, "");
 
 const $ = id => document.getElementById(id);
 const urlInput = $("url"), msg = $("msg"), loading = $("loading"), result = $("result");
-let current = null, selected = null, activeTab = "all";
+let current = null, selected = null, activeTab = "youtube";
 
 const PLAT_COLORS = {TikTok:"#000", YouTube:"#ff0033", Instagram:"#e1306c", Facebook:"#1877f2"};
 const TAB_OF = {TikTok:"tiktok", YouTube:"youtube", Instagram:"instagram", Facebook:"facebook"};
@@ -409,7 +412,7 @@ const PLATFORMS = {
 };
 
 function setTab(tab, pushHash = true){
-  if (!PLATFORMS[tab]) tab = "all";
+  if (!PLATFORMS[tab] || tab === "all") tab = "youtube";
   activeTab = tab;
   document.body.dataset.theme = tab;
   document.querySelectorAll(".tab").forEach(el =>
@@ -433,8 +436,8 @@ function setTab(tab, pushHash = true){
 document.querySelectorAll(".tab").forEach(el =>
   el.addEventListener("click", () => setTab(el.dataset.tab)));
 window.addEventListener("hashchange", () =>
-  setTab(location.hash.replace("#", "") || "all", false));
-setTab(location.hash.replace("#", "") || "all", false);
+  setTab(location.hash.replace("#", "") || "youtube", false));
+setTab(location.hash.replace("#", "") || "youtube", false);
 
 function showMsg(text, kind){
   msg.textContent = text;
@@ -452,9 +455,12 @@ function detectPlatform(u){
   if (u.includes("facebook.com") || u.includes("fb.watch")) return "Facebook";
   return null;
 }
+const TAB_NAME = {tiktok:"TikTok", youtube:"YouTube", instagram:"Instagram", facebook:"Facebook"};
 urlInput.addEventListener("input", () => {
   const p = detectPlatform(urlInput.value);
-  if (p) setTab(TAB_OF[p]);   // link paste hotay hi usi platform ka hissa khul jata hai
+  if (p && TAB_OF[p] !== activeTab)
+    showMsg(`Ye ${p} ka link hai. Ye sirf ${p} walay hisse mein chalega — upar ${p} wala button dabao.`, "error");
+  else if (p) hideMsg();
 });
 urlInput.addEventListener("keydown", e => { if (e.key === "Enter") getVideo(); });
 
@@ -484,7 +490,8 @@ async function getVideo(){
   const platform = detectPlatform(url);
   if (!platform)
     return showMsg("Ye link TikTok, YouTube, Instagram ya Facebook ka nahi lag raha. Sahi link paste karo.", "error");
-  setTab(TAB_OF[platform]);
+  if (TAB_OF[platform] !== activeTab)
+    return showMsg(`Ye ${platform} ka link hai, ${TAB_NAME[activeTab]} walay hisse mein nahi chalega. Upar ${platform} wala button dabao, phir yahi link wahan paste karo.`, "error");
 
   $("getBtn").disabled = true;
   $("loadingText").textContent =
@@ -492,10 +499,20 @@ async function getVideo(){
   loading.classList.add("on");
   result.classList.remove("on");
   try {
-    const res = await fetch(API + "/api/info", {
-      method: "POST", headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({url, platform})
-    });
+    let res;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        res = await fetch(API + "/api/info", {
+          method: "POST", headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({url, platform}),
+          signal: AbortSignal.timeout(120000)
+        });
+        break;
+      } catch (err) {
+        if (attempt >= 1) throw err;
+        $("loadingText").textContent = "Server slow hai, dobara try kar raha hoon...";
+      }
+    }
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || "Video nahi mil saki. Dobara try karo.");
     current = {...data, url};
@@ -519,7 +536,7 @@ function youtubeId(d){
 }
 
 function render(d){
-  setTab(TAB_OF[d.platform] || "all");
+  /* result usi hisse mein rehta hai jahan link dala gaya tha */
   /* Shorts-style side box: portrait 9:16 for vertical videos
      (Shorts/TikTok/Reels), 16:9 for landscape — same for all platforms. */
   const best = (d.qualities || [])[0] || {};
