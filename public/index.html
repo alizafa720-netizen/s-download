@@ -405,6 +405,15 @@ const PLATFORMS = {
 
 function setTab(tab, pushHash = true){
   if (!PLATFORMS[tab] || tab === "all") tab = "youtube";
+  if (tab !== activeTab) {
+    // Har hisse ki video sirf usi hisse mein: doosra hissa khulte hi
+    // pichli video, link aur message saaf ho jate hain.
+    current = null; selected = null;
+    result.classList.remove("on");
+    loading.classList.remove("on");
+    urlInput.value = "";
+    hideMsg();
+  }
   activeTab = tab;
   document.body.dataset.theme = tab;
   document.querySelectorAll(".tab").forEach(el =>
