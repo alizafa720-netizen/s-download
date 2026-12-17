@@ -140,7 +140,13 @@
   .preview-box img{width:100%;height:100%;object-fit:cover;display:block}
   .preview-box iframe{position:absolute;inset:0;width:100%;height:100%;border:0}
   .preview-box .plat{position:absolute;top:10px;right:10px;padding:5px 13px;border-radius:99px;font-size:12.5px;font-weight:800;color:#fff;z-index:2}
-  .preview-box .dur{position:absolute;left:10px;bottom:10px;padding:4px 11px;border-radius:9px;background:rgba(0,0,0,.75);font-size:13px;font-weight:700;z-index:2}
+  .preview-box .dur{position:absolute;left:10px;bottom:10px;padding:4px 11px;border-radius:9px;background:rgba(0,0,0,.75);font-size:13px;font-weight:700;z-index:3}
+  .preview-overlay{position:absolute;left:0;right:0;bottom:0;z-index:2;padding:34px 12px 12px;
+    background:linear-gradient(transparent,rgba(0,0,0,.88));pointer-events:none}
+  .preview-overlay .ov-title{font-size:14.5px;font-weight:800;line-height:1.35;
+    display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+  .preview-overlay .ov-tags{font-size:12.5px;font-weight:700;color:#ffd1e8;margin-top:4px;
+    white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .play-btn{position:absolute;inset:0;margin:auto;width:64px;height:64px;border-radius:50%;
     border:0;cursor:pointer;background:rgba(0,0,0,.55);color:#fff;font-size:26px;
     display:grid;place-items:center;backdrop-filter:blur(4px);transition:.18s;z-index:2}
@@ -275,6 +281,7 @@
           <img id="thumb" alt="Video thumbnail">
           <span class="plat" id="platBadge"></span>
           <span class="dur" id="durBadge"></span>
+          <div class="preview-overlay"><div class="ov-title" id="ovTitle"></div><div class="ov-tags" id="ovTags"></div></div>
           <button class="play-btn" id="playBtn" type="button" hidden aria-label="Video chalao">▶</button>
         </div>
         <div class="result-side">
@@ -573,6 +580,8 @@ function render(d){
   $("durBadge").textContent = dur;
   $("durBadge").style.display = dur ? "" : "none";
   $("rTitle").textContent = d.title || "Untitled video";
+  $("ovTitle").textContent = d.title || "";
+  $("ovTags").textContent = (d.hashtags || []).join(" ");
   $("rMeta").textContent = [d.platform, d.uploader, dur && ("⏱ " + dur)]
     .filter(Boolean).join("  •  ");
 
