@@ -20,6 +20,7 @@ downloads at full speed — that needs paid, scaled-out hosting.
 """
 import copy
 import gzip
+import html as html_lib
 import json
 import os
 import re
@@ -50,7 +51,7 @@ PREPARE_SLOTS = int(os.environ.get("PREPARE_SLOTS", "4"))
 PREPARE_WAIT = 10                   # seconds to wait for a slot before 429
 RATE_LIMIT = 30                     # info+prepare requests per IP per minute
 RATE_WINDOW = 60
-VERSION = "5"
+VERSION = "6"
 # Optional bgutil PO-token provider (separate local HTTP server). When it
 # answers /ping, YouTube extraction routes through it; when it is absent
 # or down, extraction proceeds exactly as before. NOTE: a PO token does
@@ -449,6 +450,32 @@ def info_raw_get(key):
     return None
 
 
+def facebook_og(url):
+    """Facebook aksar title/thumbnail/hashtags nahi deta download ke
+    bawajood. Page ke og: tags se title, description, tasveer laao."""
+    out = {}
+    for ua in ("facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+               "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+               "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": ua})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                page = r.read(600000).decode("utf-8", "ignore")
+        except Exception:
+            continue
+        for prop, key in (("og:title", "title"), ("og:description", "description"),
+                          ("og:image", "thumbnail")):
+            if key in out:
+                continue
+            m = (re.search(r"property=[\"']" + prop + r"[\"'][^>]*content=[\"']([^\"']*)", page)
+                 or re.search(r"content=[\"']([^\"']*)[\"'][^>]*property=[\"']" + prop, page))
+            if m and m.group(1).strip():
+                out[key] = html_lib.unescape(m.group(1)).strip()
+        if out.get("title") and out.get("thumbnail"):
+            break
+    return out
+
+
 def payload_from_info(info, platform, url=""):
     duration = info.get("duration")
     if duration and duration > MAX_DURATION:
@@ -470,13 +497,26 @@ def payload_from_info(info, platform, url=""):
     is_short = bool(is_vertical and (
         "/shorts/" in (url or "") or platform in ("TikTok", "Instagram")
         or (duration and duration <= 180)))
+    title = (info.get("title") or "").strip()
+    hashtags = extract_hashtags(info)
+    if platform == "Facebook" and url and (
+            not thumb or not hashtags or title.lower() in ("", "facebook", "untitled video")
+            or title.isdigit()):
+        og = facebook_og(url)
+        if og.get("thumbnail") and not thumb:
+            thumb = og["thumbnail"]
+        desc = (info.get("description") or og.get("description") or "").strip()
+        if title.lower() in ("", "facebook", "untitled video") or title.isdigit():
+            title = (og.get("title") or desc.splitlines()[0] if desc else "") or title
+        if not hashtags and desc:
+            hashtags = extract_hashtags({"title": title, "description": desc})
     return {
         "platform": platform,
-        "title": info.get("title") or "Untitled video",
+        "title": title or "Facebook video" if platform == "Facebook" else title or "Untitled video",
         "thumbnail": thumb,
         "duration": duration,
         "uploader": info.get("uploader") or info.get("channel") or "",
-        "hashtags": extract_hashtags(info),
+        "hashtags": hashtags,
         "qualities": qualities,
         "width": width,
         "height": height,

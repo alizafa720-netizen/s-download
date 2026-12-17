@@ -560,8 +560,12 @@ function render(d){
     playBtn.hidden = true;
   } : null;
   const thumb = $("thumb");
-  if (d.thumbnail) { thumb.src = d.thumbnail; thumb.style.display = ""; }
-  else thumb.style.display = "none";
+  if (d.thumbnail) { thumb.src = d.thumbnail; thumb.style.display = ""; box0.style.background = "#000"; }
+  else {
+    thumb.style.display = "none";
+    box0.style.background = "linear-gradient(150deg," +
+      (PLAT_COLORS[d.platform] || "#333") + ",#0a0a1c)";
+  }
   const badge = $("platBadge");
   badge.textContent = d.platform;
   badge.style.background = PLAT_COLORS[d.platform] || "#333";
