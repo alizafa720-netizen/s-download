@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""S Download backend v7 (200-user strong): frontend + /api/info + /api/prepare + /api/file.
+"""S Download backend v8 (200-user strong): frontend + /api/info + /api/prepare + /api/file.
+v8: POST /api/clear-cache — controller se info/raw/prepared cache saaf
+(active prepare jobs nahi chhute), cleared counts JSON mein wapas.
 
 Per-platform handling for TikTok / YouTube / Instagram / Facebook.
 Only public videos. Quality options come ONLY from the formats that
@@ -58,7 +60,7 @@ PREPARE_SLOTS = int(os.environ.get("PREPARE_SLOTS", "4"))
 PREPARE_WAIT = 10                   # seconds to wait for a slot before 429
 RATE_LIMIT = 30                     # info+prepare requests per IP per minute
 RATE_WINDOW = 60
-VERSION = "7"
+VERSION = "8"
 # Optional bgutil PO-token provider (separate local HTTP server). When it
 # answers /ping, YouTube extraction routes through it; when it is absent
 # or down, extraction proceeds exactly as before. NOTE: a PO token does
@@ -656,6 +658,28 @@ def cleanup_prepared():
             shutil.rmtree(entry["dir"], ignore_errors=True)
 
 
+def clear_caches():
+    """Controller ka Cache Saaf: info + raw + prepared cache khaali karo.
+
+    Sirf cache hai — chal rahe (active/in-flight) prepare jobs aur unki
+    files nahi chhuti. Prepared cache ki purani files delete hoti hain
+    (wo cache hi hain; koi dobara maange to fresh banegi). Asal cleared
+    counts wapas milte hain, andaza nahi."""
+    with INFO_CACHE_LOCK:
+        info_n = len(INFO_CACHE)
+        raw_n = len(INFO_RAW)
+        INFO_CACHE.clear()
+        INFO_RAW.clear()
+    with PREPARED_LOCK:
+        prepared_n = len(PREPARED)
+        dirs = [v["dir"] for v in PREPARED.values()]
+        PREPARED.clear()
+        PREPARED_BY_KEY.clear()
+    for d in dirs:
+        shutil.rmtree(d, ignore_errors=True)
+    return {"info": info_n, "raw": raw_n, "prepared": prepared_n}
+
+
 def selector_for(platform, format_id, has_audio):
     if platform == "YouTube" or not has_audio:
         return f"{format_id}+bestaudio[ext=m4a]/{format_id}+bestaudio/best[ext=mp4]/best"
@@ -908,6 +932,18 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/api/clear-cache":
+            # Controller se cache saaf. Body parh kar phenk do (keep-alive
+            # saaf rahe); rate limit nahi — ye sirf cache khaali karta hai,
+            # koi user data/job nahi chhuta.
+            try:
+                length = min(int(self.headers.get("Content-Length") or 0), 65536)
+                if length:
+                    self.rfile.read(length)
+            except Exception:
+                pass
+            return self.send_json({"ok": True, "version": VERSION,
+                                   "cleared": clear_caches()})
         if parsed.path not in ("/api/info", "/api/prepare"):
             return self.send_json({"error": "Not found."}, 404)
         if not rate_ok(self.client_ip()):
