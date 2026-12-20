@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""S Download backend v8 (200-user strong): frontend + /api/info + /api/prepare + /api/file.
+"""S Download backend v9 (200-user strong): frontend + /api/info + /api/prepare + /api/file.
+v9: audit fixes — handler timeout (slow-loris), POST body length guard,
+rate-table bound, prepared disk cap + orphan tmp sweep, Range resume,
+waiter deadlines, clear-cache cooldown, yt-dlp max_filesize.
 v8: POST /api/clear-cache — controller se info/raw/prepared cache saaf
 (active prepare jobs nahi chhute), cleared counts JSON mein wapas.
 
@@ -35,6 +38,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import urllib.error
 import urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -45,22 +49,37 @@ from yt_dlp.version import __version__ as YT_DLP_VERSION
 
 BASE = Path(__file__).resolve().parent
 PUBLIC = BASE / "public"
-PORT = int(os.environ.get("PORT", "8080"))
+def env_int(name, default, lo, hi):
+    """Galat env value par crash/deadlock nahi: default + clamp."""
+    try:
+        return max(lo, min(hi, int(os.environ.get(name, default))))
+    except (TypeError, ValueError):
+        return default
+
+
+PORT = env_int("PORT", 8080, 1, 65535)
 MAX_DURATION = 2 * 60 * 60          # 2 hours
 MAX_SIZE_MB = 800
 
 INFO_CACHE_TTL = 30 * 60            # seconds
 INFO_CACHE_MAX = 500
 INFO_RAW_MAX = 100                  # raw yt-dlp dicts bhari hote hain (RAM)
-INFO_SLOTS = int(os.environ.get("INFO_SLOTS", "6"))
+INFO_SLOTS = env_int("INFO_SLOTS", 6, 1, 32)
 INFO_WAIT = 15                      # slot ka intezar, phir honest 429
-MAX_HANDLER_THREADS = int(os.environ.get("MAX_HANDLER_THREADS", "64"))
+MAX_HANDLER_THREADS = env_int("MAX_HANDLER_THREADS", 64, 8, 256)
 PREPARED_TTL = 30 * 60
-PREPARE_SLOTS = int(os.environ.get("PREPARE_SLOTS", "4"))
+PREPARE_SLOTS = env_int("PREPARE_SLOTS", 4, 1, 16)
 PREPARE_WAIT = 10                   # seconds to wait for a slot before 429
 RATE_LIMIT = 30                     # info+prepare requests per IP per minute
 RATE_WINDOW = 60
-VERSION = "8"
+RATE_MAX_IPS = 10000                # rate table ki hard had (memory)
+INFO_WAIT_TOTAL = 180               # coalesce waiter ki kul had, phir 429
+PREPARE_WAIT_TOTAL = 900            # prepare waiter ki kul had, phir 429
+PREPARED_MAX_FILES = env_int("PREPARED_MAX_FILES", 24, 1, 200)
+PREPARED_MAX_MB = env_int("PREPARED_MAX_MB", 2048, 100, 20000)
+CLEAR_CACHE_COOLDOWN = 10           # seconds; baar-baar clear abuse rok
+MAX_BODY = 65536
+VERSION = "9"
 # Optional bgutil PO-token provider (separate local HTTP server). When it
 # answers /ping, YouTube extraction routes through it; when it is absent
 # or down, extraction proceeds exactly as before. NOTE: a PO token does
@@ -247,6 +266,7 @@ def _extract_once(url, platform, download, outtmpl, fmt, use_pot):
     if download:
         opts.update({"format": fmt, "outtmpl": outtmpl,
                      "merge_output_format": "mp4", "overwrites": True,
+                     "max_filesize": MAX_SIZE_MB * 1_000_000,
                      "concurrent_fragment_downloads": 8})
     pot_used = False
     if platform == "YouTube":
@@ -290,6 +310,9 @@ def download_from_info(info, fmt, outtmpl, platform=None):
     opts.update({
         "format": fmt, "outtmpl": outtmpl,
         "merge_output_format": "mp4", "overwrites": True,
+        # Size pehle se maloom ho to yt-dlp wahin rok de; unknown size
+        # par download ke baad wala asal size check phir bhi hai.
+        "max_filesize": MAX_SIZE_MB * 1_000_000,
         "concurrent_fragment_downloads": 8,
     })
     if platform == "YouTube":
@@ -469,6 +492,20 @@ def info_raw_get(key):
     return None
 
 
+class _OgRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """og fetch sirf Facebook hosts par rahe — redirect se andar ke
+    address (SSRF) par nahi jaye."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        host = (urllib.parse.urlparse(newurl).hostname or "").lower()
+        if not any(host == b or host.endswith("." + b)
+                   for b in ("facebook.com", "fb.watch", "fbcdn.net")):
+            raise urllib.error.URLError("og redirect blocked: " + host)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OG_OPENER = urllib.request.build_opener(_OgRedirectHandler)
+
+
 def facebook_og(url):
     """Facebook aksar title/thumbnail/hashtags nahi deta download ke
     bawajood. Page ke og: tags se title, description, tasveer laao."""
@@ -478,7 +515,7 @@ def facebook_og(url):
                "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": ua})
-            with urllib.request.urlopen(req, timeout=15) as r:
+            with _OG_OPENER.open(req, timeout=8) as r:
                 page = r.read(600000).decode("utf-8", "ignore")
         except Exception:
             continue
@@ -583,13 +620,19 @@ def info_payload(url, platform_hint=None):
             else:
                 leader = False
         if not leader:
-            flight["event"].wait(timeout=180)
+            # Kul intezar ki had: leader kahin atak jaye to waiter
+            # hamesha ke liye handler thread nahi rokta, honest 429.
+            if not flight["event"].wait(timeout=INFO_WAIT_TOTAL):
+                raise BusyError(
+                    "Server abhi busy hai — video ki maloomat mein der "
+                    "ho rahi hai. Thoda intezar karke dobara try karo.")
             if flight["payload"] is not None:
                 out = copy.deepcopy(flight["payload"])
                 out["cached"] = True
                 return out
             if flight["error"]:
-                raise flight["error"]
+                e = flight["error"]
+                raise type(e)(str(e)) if isinstance(e, ValueError) else e
             cached = info_cache_get(key)
             if cached is not None:
                 cached["cached"] = True
@@ -597,6 +640,13 @@ def info_payload(url, platform_hint=None):
             continue
         global INFO_ACTIVE
         try:
+            # Double-check: leader bannay se pehle kisi aur ne cache
+            # bhar diya ho to dobara extraction nahi (coalesce race).
+            cached = info_cache_get(key)
+            if cached is not None:
+                flight["payload"] = copy.deepcopy(cached)
+                cached["cached"] = True
+                return cached
             if not INFO_SEM.acquire(timeout=INFO_WAIT):
                 raise BusyError(
                     "Server abhi busy hai — bohat log ek saath video "
@@ -656,6 +706,45 @@ def cleanup_prepared():
             entry = PREPARED.pop(t)
             PREPARED_BY_KEY.pop(entry["key"], None)
             shutil.rmtree(entry["dir"], ignore_errors=True)
+
+
+def _evict_prepared_locked(keep_token=None):
+    """PREPARED_LOCK ke andar: disk cap se zyada ho to sab se purani
+    prepared files hatao (chalti stream ka open fd Linux par safe hai;
+    naya token maangne par fresh banegi)."""
+    total = sum(v.get("size_bytes", 0) for v in PREPARED.values())
+    cap = PREPARED_MAX_MB * 1_000_000
+    for token in sorted(PREPARED, key=lambda t: PREPARED[t]["expires"]):
+        if len(PREPARED) <= PREPARED_MAX_FILES and total <= cap:
+            break
+        if token == keep_token:
+            continue
+        entry = PREPARED.pop(token)
+        PREPARED_BY_KEY.pop(entry["key"], None)
+        total -= entry.get("size_bytes", 0)
+        shutil.rmtree(entry["dir"], ignore_errors=True)
+
+
+def sweep_orphan_tmp(max_age=PREPARED_TTL):
+    """Restart/crash ke baad bachi purani sdownload-* tmp dirs saaf
+    (sirf apna prefix, sirf purani). Ginti wapas."""
+    removed = 0
+    cutoff = time.time() - max_age
+    try:
+        names = os.listdir(tempfile.gettempdir())
+    except OSError:
+        return 0
+    for name in names:
+        if not name.startswith("sdownload-"):
+            continue
+        path = os.path.join(tempfile.gettempdir(), name)
+        try:
+            if os.path.isdir(path) and os.path.getmtime(path) < cutoff:
+                shutil.rmtree(path, ignore_errors=True)
+                removed += 1
+        except OSError:
+            pass
+    return removed
 
 
 def clear_caches():
@@ -769,13 +858,19 @@ def prepare_cached(url, format_id):
         if not leader:
             # Someone else is already preparing exactly this file: wait for
             # them instead of downloading it again.
-            flight["event"].wait(timeout=600)
+            if not flight["event"].wait(timeout=PREPARE_WAIT_TOTAL):
+                raise BusyError(
+                    "Server abhi busy hai — download tayyar honay mein "
+                    "der ho rahi hai. Thoda intezar karke dobara try karo.")
             if flight["token"]:
                 with PREPARED_LOCK:
                     entry = PREPARED.get(flight["token"])
                 if entry:
                     return flight["token"], entry, True
             if flight["error"]:
+                # Busy waiter ko bhi 429 mile, 502 nahi.
+                if flight.get("busy"):
+                    raise BusyError(flight["error"])
                 raise ValueError(flight["error"])
             continue  # leader vanished without a result; retry as leader
 
@@ -793,16 +888,20 @@ def prepare_cached(url, format_id):
                     PREPARE_ACTIVE -= 1
                 PREPARE_SEM.release()
             token = secrets.token_urlsafe(24)
+            size_bytes = file.stat().st_size
             entry = {"dir": tmp, "file": str(file), "filename": filename,
                      "key": key, "expires": time.time() + PREPARED_TTL,
-                     "size_mb": round(file.stat().st_size / 1_000_000, 1)}
+                     "size_bytes": size_bytes,
+                     "size_mb": round(size_bytes / 1_000_000, 1)}
             with PREPARED_LOCK:
                 PREPARED[token] = entry
                 PREPARED_BY_KEY[key] = token
+                _evict_prepared_locked(keep_token=token)
             flight["token"] = token
             return token, entry, False
         except ValueError as e:
             flight["error"] = str(e)
+            flight["busy"] = isinstance(e, BusyError)
             raise
         finally:
             with PREPARED_LOCK:
@@ -813,6 +912,8 @@ def prepare_cached(url, format_id):
 # -- per-IP rate limit ------------------------------------------------------
 RATE = {}
 RATE_LOCK = threading.Lock()
+_LAST_CLEAR = 0.0
+_CLEAR_LOCK = threading.Lock()
 
 
 def rate_ok(ip):
@@ -824,9 +925,17 @@ def rate_ok(ip):
         if len(hits) >= RATE_LIMIT:
             return False
         hits.append(now)
-        if len(RATE) > 10000:  # keep the table bounded
-            for old in [k for k, v in RATE.items() if not v][:1000]:
+        if len(RATE) > RATE_MAX_IPS:
+            # Purani (window se bahar) entries saaf; phir bhi zyada hon
+            # to sab se purani hatao — table kabhi be-had nahi barhti
+            # (spoofed X-Forwarded-For se bhi nahi).
+            for old in [k for k, v in RATE.items()
+                        if not v or v[-1] < now - RATE_WINDOW]:
                 del RATE[old]
+            if len(RATE) > RATE_MAX_IPS:
+                for old in sorted(RATE, key=lambda k: RATE[k][-1]
+                                  if RATE[k] else 0)[:len(RATE) - RATE_MAX_IPS]:
+                    del RATE[old]
         return True
 
 
@@ -851,6 +960,10 @@ def static_bytes(target):
 class Handler(BaseHTTPRequestHandler):
     server_version = "SDownload/2.0"
     protocol_version = "HTTP/1.1"   # keep-alive; every reply sets a length
+    # Idle/slow client handler thread hamesha nahi rok sakta (slow-loris
+    # se 64 threads bhar jayen to health bhi band ho jati thi). Ye har
+    # socket operation ki khamoshi ki had hai, kul download ki nahi.
+    timeout = 60
 
     def log_message(self, fmt, *args):
         print("%s %s" % (self.address_string(), fmt % args), flush=True)
@@ -862,6 +975,7 @@ class Handler(BaseHTTPRequestHandler):
                            code if 400 <= code < 600 else 500)
         except Exception:
             pass
+        self.close_connection = True
 
     # -- helpers ---------------------------------------------------------
     def cors(self):
@@ -928,20 +1042,44 @@ class Handler(BaseHTTPRequestHandler):
             return self.handle_download(urllib.parse.parse_qs(parsed.query))
         if parsed.path == "/api/file":
             return self.handle_file(urllib.parse.parse_qs(parsed.query))
+        if parsed.path.startswith("/api/"):
+            return self.send_json({"error": "Not found."}, 404)
         return self.serve_static(parsed.path)
+
+    def read_body(self):
+        """POST body sakhti se: negative/hadd se bara Content-Length ya
+        chunked encoding par connection band + 413 (pehle negative
+        length par read(-1) EOF tak block/memory kha sakta tha, aur
+        kata hua body keep-alive ko zehreela kar deta tha)."""
+        if self.headers.get("Transfer-Encoding"):
+            self.close_connection = True
+            return None
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            self.close_connection = True
+            return None
+        if length < 0 or length > MAX_BODY:
+            self.close_connection = True
+            return None
+        return self.rfile.read(length) if length else b""
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/api/clear-cache":
             # Controller se cache saaf. Body parh kar phenk do (keep-alive
-            # saaf rahe); rate limit nahi — ye sirf cache khaali karta hai,
-            # koi user data/job nahi chhuta.
-            try:
-                length = min(int(self.headers.get("Content-Length") or 0), 65536)
-                if length:
-                    self.rfile.read(length)
-            except Exception:
-                pass
+            # saaf rahe). Auth controller ke paas hai; yahan cooldown hai
+            # taake koi baar-baar cache saaf karke server par bojh na dale.
+            if self.read_body() is None:
+                return self.send_json({"error": "Request bohat bari hai."}, 413)
+            global _LAST_CLEAR
+            now = time.time()
+            with _CLEAR_LOCK:
+                if now - _LAST_CLEAR < CLEAR_CACHE_COOLDOWN:
+                    return self.send_json(
+                        {"ok": True, "version": VERSION, "throttled": True,
+                         "cleared": {"info": 0, "raw": 0, "prepared": 0}})
+                _LAST_CLEAR = now
             return self.send_json({"ok": True, "version": VERSION,
                                    "cleared": clear_caches()})
         if parsed.path not in ("/api/info", "/api/prepare"):
@@ -950,9 +1088,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(
                 {"error": "Bohat zyada requests ho gayi hain. "
                           "Ek minute baad dobara try karo."}, 429)
+        body = self.read_body()
+        if body is None:
+            return self.send_json({"error": "Request bohat bari hai."}, 413)
         try:
-            length = min(int(self.headers.get("Content-Length") or 0), 65536)
-            data = json.loads(self.rfile.read(length) or b"{}")
+            data = json.loads(body or b"{}")
+            if not isinstance(data, dict):
+                raise ValueError("bad json")
             url = str(data.get("url") or "").strip()
         except Exception:
             return self.send_json({"error": "Sahi video link paste karo."}, 400)
@@ -983,21 +1125,58 @@ class Handler(BaseHTTPRequestHandler):
             "size_mb": entry["size_mb"], "reused": reused})
 
     def stream_file(self, file, filename):
-        size = Path(file).stat().st_size
-        self.send_response(200)
-        self.cors()
-        self.send_header("Content-Type", "video/mp4")
-        self.send_header("Content-Length", str(size))
-        self.send_header(
-            "Content-Disposition",
-            "attachment; filename=\"%s\"; filename*=UTF-8''%s"
-            % (filename.encode("ascii", "ignore").decode() or "video.mp4",
-               urllib.parse.quote(filename)))
-        self.end_headers()
-        if self.command == "HEAD":
-            return
-        with open(file, "rb") as fh:
-            shutil.copyfileobj(fh, self.wfile, length=1024 * 1024)
+        # Pehle open, phir size: cleanup/clear-cache beech mein file
+        # hata de to saaf OSError mile (handler crash nahi), aur khuli
+        # file unlink ke baad bhi stream hoti rehti hai.
+        fh = open(file, "rb")
+        try:
+            size = os.fstat(fh.fileno()).st_size
+            start, end, status = 0, size - 1, 200
+            rng = (self.headers.get("Range") or "").strip()
+            m = re.fullmatch(r"bytes=(\d*)-(\d*)", rng) if rng else None
+            if m and (m.group(1) or m.group(2)):
+                if m.group(1):
+                    start = int(m.group(1))
+                    end = int(m.group(2)) if m.group(2) else size - 1
+                else:  # suffix: aakhri N bytes
+                    start = max(0, size - int(m.group(2)))
+                if start >= size or end < start:
+                    self.send_response(416)
+                    self.cors()
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                end = min(end, size - 1)
+                status = 206
+            length = end - start + 1
+            self.send_response(status)
+            self.cors()
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Accept-Ranges", "bytes")
+            if status == 206:
+                self.send_header("Content-Range",
+                                 f"bytes {start}-{end}/{size}")
+            self.send_header("Content-Length", str(length))
+            self.send_header(
+                "Content-Disposition",
+                "attachment; filename=\"%s\"; filename*=UTF-8''%s"
+                % (filename.encode("ascii", "ignore").decode() or "video.mp4",
+                   urllib.parse.quote(filename)))
+            self.end_headers()
+            self._stream_started = True
+            if self.command == "HEAD":
+                return
+            fh.seek(start)
+            remaining = length
+            while remaining > 0:
+                chunk = fh.read(min(1024 * 1024, remaining))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                remaining -= len(chunk)
+        finally:
+            fh.close()
 
     def handle_file(self, qs):
         token = (qs.get("token") or [""])[0]
@@ -1012,17 +1191,28 @@ class Handler(BaseHTTPRequestHandler):
             self.stream_file(entry["file"], entry["filename"])
         except (BrokenPipeError, ConnectionResetError):
             pass
+        except OSError:
+            if getattr(self, "_stream_started", False):
+                return  # headers ja chuke, JSON ghusana galat hoga
+            return self.send_json(
+                {"error": "Ye download expire ho gaya hai. "
+                          "Video dobara fetch karo."}, 410)
 
     def serve_static(self, path):
         rel = "index.html" if path in ("/", "") else urllib.parse.unquote(path).lstrip("/")
-        target = (PUBLIC / rel).resolve()
-        if PUBLIC.resolve() not in target.parents and target != PUBLIC.resolve():
+        try:
+            target = (PUBLIC / rel).resolve()
+            if PUBLIC.resolve() not in target.parents and target != PUBLIC.resolve():
+                return self.send_json({"error": "Not found."}, 404)
+            if not target.is_file():
+                target = PUBLIC / "index.html"
+            if not target.is_file():
+                return self.send_json({"error": "Frontend not found."}, 404)
+            body, gz = static_bytes(target)
+        except (OSError, ValueError):
+            # Null byte / bohat lamba path / beech mein gayab file:
+            # saaf 404, handler crash nahi.
             return self.send_json({"error": "Not found."}, 404)
-        if not target.is_file():
-            target = PUBLIC / "index.html"
-        if not target.is_file():
-            return self.send_json({"error": "Frontend not found."}, 404)
-        body, gz = static_bytes(target)
         use_gz = bool(gz) and "gzip" in (self.headers.get("Accept-Encoding") or "")
         payload = gz if use_gz else body
         try:
@@ -1043,6 +1233,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def handle_download(self, qs):
         # Legacy direct route, kept working via the same prepared cache.
+        # Rate limit yahan bhi: warna POST wali had GET se bypass hoti thi.
+        if not rate_ok(self.client_ip()):
+            return self.send_json(
+                {"error": "Bohat zyada requests ho gayi hain. "
+                          "Ek minute baad dobara try karo."}, 429)
         url = (qs.get("url") or [""])[0].strip()
         format_id = (qs.get("format_id") or [""])[0].strip()
         try:
@@ -1055,6 +1250,12 @@ class Handler(BaseHTTPRequestHandler):
             self.stream_file(entry["file"], entry["filename"])
         except (BrokenPipeError, ConnectionResetError):
             pass
+        except OSError:
+            if getattr(self, "_stream_started", False):
+                return  # headers ja chuke, JSON ghusana galat hoga
+            return self.send_json(
+                {"error": "Ye download expire ho gaya hai. "
+                          "Video dobara fetch karo."}, 410)
 
 
 class Server(ThreadingHTTPServer):
@@ -1081,6 +1282,7 @@ class Server(ThreadingHTTPServer):
 
 
 if __name__ == "__main__":
+    sweep_orphan_tmp()
     print(f"S Download v{VERSION} listening on 0.0.0.0:{PORT} "
           f"(yt-dlp {YT_DLP_VERSION}, prepare slots {PREPARE_SLOTS})",
           flush=True)
