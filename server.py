@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""S Download backend v2: frontend + /api/info + /api/prepare + /api/file.
+"""S Download backend v7 (200-user strong): frontend + /api/info + /api/prepare + /api/file.
 
 Per-platform handling for TikTok / YouTube / Instagram / Facebook.
 Only public videos. Quality options come ONLY from the formats that
@@ -7,7 +7,10 @@ actually exist for that video, each with its real/estimated MB size
 (null when unknown). No cookies, no login, no database.
 
 Strength features (so many users at once stay smooth on a small server):
-- /api/info result cache (10 min) — repeat links answer instantly
+- /api/info result cache (30 min) + in-flight coalescing — same link
+  50 log ek saath bhejen to ek hi asal extraction, baaki wahi jawab
+- bounded info concurrency + honest JSON 429 "busy/queue" (hang/crash
+  nahi), bounded handler threads (200 page users par RAM safe)
 - prepared-download cache + in-flight de-duplication — the same
   url+quality is downloaded once and reused, even under a rush
 - bounded concurrency for heavy prepare jobs (friendly 429 "busy"
@@ -46,12 +49,16 @@ MAX_SIZE_MB = 800
 
 INFO_CACHE_TTL = 30 * 60            # seconds
 INFO_CACHE_MAX = 500
+INFO_RAW_MAX = 100                  # raw yt-dlp dicts bhari hote hain (RAM)
+INFO_SLOTS = int(os.environ.get("INFO_SLOTS", "6"))
+INFO_WAIT = 15                      # slot ka intezar, phir honest 429
+MAX_HANDLER_THREADS = int(os.environ.get("MAX_HANDLER_THREADS", "64"))
 PREPARED_TTL = 30 * 60
 PREPARE_SLOTS = int(os.environ.get("PREPARE_SLOTS", "4"))
 PREPARE_WAIT = 10                   # seconds to wait for a slot before 429
 RATE_LIMIT = 30                     # info+prepare requests per IP per minute
 RATE_WINDOW = 60
-VERSION = "6"
+VERSION = "7"
 # Optional bgutil PO-token provider (separate local HTTP server). When it
 # answers /ping, YouTube extraction routes through it; when it is absent
 # or down, extraction proceeds exactly as before. NOTE: a PO token does
@@ -95,6 +102,13 @@ def pot_available():
     with _POT_LOCK:
         _POT_STATE.update(ok=ok, checked=now)
     return ok
+
+
+def pot_cached():
+    """Health ke liye: sirf aakhri maloom haal, network ping NAHI
+    (health halka/fast rahe, bojh mein bhi foran jawab)."""
+    with _POT_LOCK:
+        return bool(_POT_STATE["ok"])
 
 
 def youtube_opts(opts, use_pot=True):
@@ -436,6 +450,9 @@ def info_cache_put(key, payload, raw=None):
                 INFO_RAW.pop(old, None)
         INFO_CACHE[key] = (time.time() + INFO_CACHE_TTL, copy.deepcopy(payload))
         if raw is not None:
+            if len(INFO_RAW) >= INFO_RAW_MAX and key not in INFO_RAW:
+                for old in sorted(INFO_RAW, key=lambda k: INFO_RAW[k][0])[:20]:
+                    del INFO_RAW[old]
             INFO_RAW[key] = (time.time() + INFO_CACHE_TTL, raw)
 
 
@@ -526,6 +543,16 @@ def payload_from_info(info, platform, url=""):
     }
 
 
+class BusyError(ValueError):
+    """Server busy hai — handler isay honest JSON 429 banata hai."""
+    pass
+
+
+INFO_INFLIGHT = {}      # key -> {"event", "payload", "error"}
+INFO_SEM = threading.BoundedSemaphore(INFO_SLOTS)
+INFO_ACTIVE = 0
+
+
 def info_payload(url, platform_hint=None):
     # The host decides the platform; a frontend hint never overrides it.
     platform = platform_for(url)
@@ -541,18 +568,63 @@ def info_payload(url, platform_hint=None):
     if cached is not None:
         cached["cached"] = True
         return cached
-    try:
-        info = extract(url, platform=platform)
-    except Exception as e:
-        print("info error:", platform, e, flush=True)
-        raise ValueError(friendly_error(e, platform))
-    if not info:
-        raise ValueError(friendly_error(RuntimeError("no video"), platform))
-    payload = payload_from_info(info, platform, url)
-    info_cache_put(key, payload, raw=info)
-    payload = copy.deepcopy(payload)
-    payload["cached"] = False
-    return payload
+    # Coalescing: same link ek saath bohat log bhejen to sirf leader
+    # asal extraction karta hai, baaki usi jawab ka intezar karte hain.
+    while True:
+        with INFO_CACHE_LOCK:
+            flight = INFO_INFLIGHT.get(key)
+            if flight is None:
+                flight = {"event": threading.Event(), "payload": None,
+                          "error": None}
+                INFO_INFLIGHT[key] = flight
+                leader = True
+            else:
+                leader = False
+        if not leader:
+            flight["event"].wait(timeout=180)
+            if flight["payload"] is not None:
+                out = copy.deepcopy(flight["payload"])
+                out["cached"] = True
+                return out
+            if flight["error"]:
+                raise flight["error"]
+            cached = info_cache_get(key)
+            if cached is not None:
+                cached["cached"] = True
+                return cached
+            continue
+        global INFO_ACTIVE
+        try:
+            if not INFO_SEM.acquire(timeout=INFO_WAIT):
+                raise BusyError(
+                    "Server abhi busy hai — bohat log ek saath video "
+                    "dekh rahe hain. Thoda intezar karke dobara try karo.")
+            with INFO_CACHE_LOCK:
+                INFO_ACTIVE += 1
+            try:
+                info = extract(url, platform=platform)
+            except Exception as e:
+                print("info error:", platform, e, flush=True)
+                raise ValueError(friendly_error(e, platform))
+            finally:
+                with INFO_CACHE_LOCK:
+                    INFO_ACTIVE -= 1
+                INFO_SEM.release()
+            if not info:
+                raise ValueError(friendly_error(RuntimeError("no video"), platform))
+            payload = payload_from_info(info, platform, url)
+            info_cache_put(key, payload, raw=info)
+            flight["payload"] = copy.deepcopy(payload)
+            payload = copy.deepcopy(payload)
+            payload["cached"] = False
+            return payload
+        except BaseException as e:
+            flight["error"] = e
+            raise
+        finally:
+            with INFO_CACHE_LOCK:
+                INFO_INFLIGHT.pop(key, None)
+            flight["event"].set()
 
 
 def safe_filename(title):
@@ -649,10 +721,6 @@ def prepare_download(url, format_id):
         shutil.rmtree(tmp, ignore_errors=True)
         print("prepare error:", e, flush=True)
         raise ValueError(friendly_error(e, platform))
-
-
-class BusyError(ValueError):
-    pass
 
 
 def prepare_cached(url, format_id):
@@ -779,10 +847,18 @@ class Handler(BaseHTTPRequestHandler):
 
     def send_json(self, obj, status=200):
         body = json.dumps(obj).encode()
+        gz = (len(body) > 1024
+              and "gzip" in (self.headers.get("Accept-Encoding") or ""))
+        if gz:
+            body = gzip.compress(body, compresslevel=6)
         try:
             self.send_response(status)
             self.cors()
             self.send_header("Content-Type", "application/json")
+            if gz:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             if self.command != "HEAD":
@@ -814,11 +890,16 @@ class Handler(BaseHTTPRequestHandler):
             with PREPARED_LOCK:
                 prepared_n = len(PREPARED)
                 active = PREPARE_ACTIVE
+            with INFO_CACHE_LOCK:
+                info_active, info_inflight = INFO_ACTIVE, len(INFO_INFLIGHT)
+            # Health halka hai: koi network ping / heavy kaam nahi.
             return self.send_json({
                 "ok": True, "version": VERSION, "yt_dlp": YT_DLP_VERSION,
                 "info_cache": cache_n, "prepared": prepared_n,
                 "prepare_active": active, "prepare_slots": PREPARE_SLOTS,
-                "pot": pot_available()})
+                "info_active": info_active, "info_slots": INFO_SLOTS,
+                "info_inflight": info_inflight,
+                "pot": pot_cached()})
         if parsed.path == "/api/download":
             return self.handle_download(urllib.parse.parse_qs(parsed.query))
         if parsed.path == "/api/file":
@@ -845,6 +926,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.handle_prepare(url, str(data.get("format_id") or "").strip())
         try:
             return self.send_json(info_payload(url, data.get("platform")))
+        except BusyError as e:
+            return self.send_json({"error": str(e), "busy": True}, 429)
         except ValueError as e:
             return self.send_json({"error": str(e)}, 400)
         except Exception as e:
@@ -856,7 +939,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             token, entry, reused = prepare_cached(url, format_id)
         except BusyError as e:
-            return self.send_json({"error": str(e)}, 429)
+            return self.send_json({"error": str(e), "busy": True}, 429)
         except ValueError as e:
             return self.send_json({"error": str(e)}, 502)
         return self.send_json({
@@ -940,8 +1023,25 @@ class Handler(BaseHTTPRequestHandler):
 
 class Server(ThreadingHTTPServer):
     daemon_threads = True
-    request_queue_size = 128
+    request_queue_size = 512        # 200 logon ka burst backlog mein
     allow_reuse_address = True
+    _thread_sem = threading.BoundedSemaphore(MAX_HANDLER_THREADS)
+
+    def process_request(self, request, client_address):
+        # Handler threads bounded: 200 page users par RAM/thread phatay
+        # nahi; zyada connection backlog mein intezar karte hain.
+        self._thread_sem.acquire()
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._thread_sem.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._thread_sem.release()
 
 
 if __name__ == "__main__":
