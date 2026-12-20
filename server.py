@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""S Download backend v9 (200-user strong): frontend + /api/info + /api/prepare + /api/file.
+"""S Download backend v10 (200-user strong): frontend + /api/info + /api/prepare + /api/file.
+v10: LRU info/raw cache + sliding TTL (hard 2h cap), prepared LRU touch
++ rmtree lock ke bahar, throttled expired sweep (health se bhi), static
+ETag/304 + asset lambi cache (HTML no-cache), POST body pehle parho
+(rate-limit/404 par keep-alive zehreela nahi hota).
 v9: audit fixes — handler timeout (slow-loris), POST body length guard,
 rate-table bound, prepared disk cap + orphan tmp sweep, Range resume,
 waiter deadlines, clear-cache cooldown, yt-dlp max_filesize.
@@ -40,7 +44,7 @@ import time
 import urllib.parse
 import urllib.error
 import urllib.request
-from collections import deque
+from collections import OrderedDict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -61,7 +65,8 @@ PORT = env_int("PORT", 8080, 1, 65535)
 MAX_DURATION = 2 * 60 * 60          # 2 hours
 MAX_SIZE_MB = 800
 
-INFO_CACHE_TTL = 30 * 60            # seconds
+INFO_CACHE_TTL = 30 * 60            # seconds; hit par renew (sliding)
+INFO_CACHE_MAX_AGE = 2 * 60 * 60    # hard cap: popular link bhi 2h baad fresh
 INFO_CACHE_MAX = 500
 INFO_RAW_MAX = 100                  # raw yt-dlp dicts bhari hote hain (RAM)
 INFO_SLOTS = env_int("INFO_SLOTS", 6, 1, 32)
@@ -79,7 +84,7 @@ PREPARED_MAX_FILES = env_int("PREPARED_MAX_FILES", 24, 1, 200)
 PREPARED_MAX_MB = env_int("PREPARED_MAX_MB", 2048, 100, 20000)
 CLEAR_CACHE_COOLDOWN = 10           # seconds; baar-baar clear abuse rok
 MAX_BODY = 65536
-VERSION = "9"
+VERSION = "10"
 # Optional bgutil PO-token provider (separate local HTTP server). When it
 # answers /ping, YouTube extraction routes through it; when it is absent
 # or down, extraction proceeds exactly as before. NOTE: a PO token does
@@ -450,46 +455,80 @@ def extract_hashtags(info):
 
 
 # -- info cache -----------------------------------------------------------
-INFO_CACHE = {}
-INFO_RAW = {}   # normalized_url -> (expires, raw yt-dlp info dict)
+# LRU (OrderedDict): cap par sirf sab se purana istemal-shuda entry jata
+# hai, poora dict sort nahi hota (pehle har put par sort tha). Hit par
+# TTL renew hota hai taake mashhoor link har 30 min par dobara extract
+# na ho, lekin hard cap INFO_CACHE_MAX_AGE ke baad fresh lazmi hai
+# (purani quality/size hamesha chipki nahi rehti). Deepcopy lock ke
+# BAHAR: raw dict bara hota hai, lock ke andar copy sab ko rokta tha.
+INFO_CACHE = OrderedDict()   # key -> (expires, payload, created)
+INFO_RAW = OrderedDict()     # key -> (expires, raw yt-dlp info, created)
 INFO_CACHE_LOCK = threading.Lock()
 
 
-def info_cache_get(key):
+def _cache_get(cache, key):
     now = time.time()
     with INFO_CACHE_LOCK:
-        entry = INFO_CACHE.get(key)
-        if entry and entry[0] > now:
-            return copy.deepcopy(entry[1])
-        if entry:
-            del INFO_CACHE[key]
-    return None
+        entry = cache.get(key)
+        if not entry:
+            return None
+        expires, value, created = entry
+        if expires <= now:
+            del cache[key]
+            return None
+        cache.move_to_end(key)
+        # Sliding renew, hard age cap ke andar.
+        cache[key] = (min(now + INFO_CACHE_TTL,
+                          created + INFO_CACHE_MAX_AGE), value, created)
+    return copy.deepcopy(value)
+
+
+def info_cache_get(key):
+    return _cache_get(INFO_CACHE, key)
+
+
+def _cache_put(cache, key, value, cap):
+    now = time.time()
+    with INFO_CACHE_LOCK:
+        cache[key] = (now + INFO_CACHE_TTL, value, now)
+        cache.move_to_end(key)
+        while len(cache) > cap:
+            cache.popitem(last=False)   # LRU: sab se purana istemal gaya
 
 
 def info_cache_put(key, payload, raw=None):
-    with INFO_CACHE_LOCK:
-        if len(INFO_CACHE) >= INFO_CACHE_MAX:
-            # drop the soonest-to-expire entries
-            for old in sorted(INFO_CACHE, key=lambda k: INFO_CACHE[k][0])[:50]:
-                del INFO_CACHE[old]
-                INFO_RAW.pop(old, None)
-        INFO_CACHE[key] = (time.time() + INFO_CACHE_TTL, copy.deepcopy(payload))
-        if raw is not None:
-            if len(INFO_RAW) >= INFO_RAW_MAX and key not in INFO_RAW:
-                for old in sorted(INFO_RAW, key=lambda k: INFO_RAW[k][0])[:20]:
-                    del INFO_RAW[old]
-            INFO_RAW[key] = (time.time() + INFO_CACHE_TTL, raw)
+    _cache_put(INFO_CACHE, key, copy.deepcopy(payload), INFO_CACHE_MAX)
+    if raw is not None:
+        _cache_put(INFO_RAW, key, raw, INFO_RAW_MAX)
 
 
 def info_raw_get(key):
+    return _cache_get(INFO_RAW, key)
+
+
+_LAST_SWEEP = 0.0
+_SWEEP_LOCK = threading.Lock()
+
+
+def sweep_expired(force=False):
+    """Expired info/raw/prepared saaf — throttled (60s) taake health/
+    page burst par bojh na bane; cap pehle hi memory/disk bound rakhta
+    hai, ye sirf purani cheez waqt par hatata hai. rmtree lock ke bahar."""
+    global _LAST_SWEEP
     now = time.time()
+    with _SWEEP_LOCK:
+        if not force and now - _LAST_SWEEP < 60:
+            return {"info": 0, "raw": 0, "prepared": 0}
+        _LAST_SWEEP = now
+    counts = {}
     with INFO_CACHE_LOCK:
-        entry = INFO_RAW.get(key)
-        if entry and entry[0] > now:
-            return copy.deepcopy(entry[1])
-        if entry:
-            del INFO_RAW[key]
-    return None
+        for name, cache in (("info", INFO_CACHE), ("raw", INFO_RAW)):
+            dead = [k for k, v in cache.items() if v[0] <= now]
+            for k in dead:
+                del cache[k]
+            counts[name] = len(dead)
+    counts["prepared"] = cleanup_prepared()
+    return counts
 
 
 class _OgRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -699,22 +738,32 @@ PREPARE_INFLIGHT = {}         # key -> {"event": Event, "token":, "error":}
 
 
 def cleanup_prepared():
+    """Expired prepared hatao; ginti wapas. rmtree lock ke BAHAR:
+    bari dir delete karte hue lock pakarna sab prepare/file rokta tha."""
     now = time.time()
+    dirs = []
     with PREPARED_LOCK:
         expired = [t for t, v in PREPARED.items() if v["expires"] < now]
         for t in expired:
             entry = PREPARED.pop(t)
             PREPARED_BY_KEY.pop(entry["key"], None)
-            shutil.rmtree(entry["dir"], ignore_errors=True)
+            dirs.append(entry["dir"])
+    for d in dirs:
+        shutil.rmtree(d, ignore_errors=True)
+    return len(dirs)
 
 
 def _evict_prepared_locked(keep_token=None):
-    """PREPARED_LOCK ke andar: disk cap se zyada ho to sab se purani
-    prepared files hatao (chalti stream ka open fd Linux par safe hai;
-    naya token maangne par fresh banegi)."""
+    """PREPARED_LOCK ke andar: disk/file cap se zyada ho to sab se kam
+    haal mein istemal hui (LRU) prepared files hatao — mashhoor file
+    jo baar-baar download ho rahi hai wo sirf purani honay par nahi
+    jati. Dirs wapas; caller rmtree lock ke bahar karta hai (chalti
+    stream ka open fd Linux par safe hai)."""
     total = sum(v.get("size_bytes", 0) for v in PREPARED.values())
     cap = PREPARED_MAX_MB * 1_000_000
-    for token in sorted(PREPARED, key=lambda t: PREPARED[t]["expires"]):
+    dirs = []
+    for token in sorted(PREPARED,
+                        key=lambda t: PREPARED[t].get("last_access", 0)):
         if len(PREPARED) <= PREPARED_MAX_FILES and total <= cap:
             break
         if token == keep_token:
@@ -722,7 +771,8 @@ def _evict_prepared_locked(keep_token=None):
         entry = PREPARED.pop(token)
         PREPARED_BY_KEY.pop(entry["key"], None)
         total -= entry.get("size_bytes", 0)
-        shutil.rmtree(entry["dir"], ignore_errors=True)
+        dirs.append(entry["dir"])
+    return dirs
 
 
 def sweep_orphan_tmp(max_age=PREPARED_TTL):
@@ -846,6 +896,7 @@ def prepare_cached(url, format_id):
             token = PREPARED_BY_KEY.get(key)
             entry = PREPARED.get(token) if token else None
             if entry and entry["expires"] > time.time():
+                entry["last_access"] = time.time()   # LRU touch
                 return token, entry, True
             flight = PREPARE_INFLIGHT.get(key)
             if flight is None:
@@ -865,6 +916,8 @@ def prepare_cached(url, format_id):
             if flight["token"]:
                 with PREPARED_LOCK:
                     entry = PREPARED.get(flight["token"])
+                    if entry:
+                        entry["last_access"] = time.time()
                 if entry:
                     return flight["token"], entry, True
             if flight["error"]:
@@ -891,12 +944,15 @@ def prepare_cached(url, format_id):
             size_bytes = file.stat().st_size
             entry = {"dir": tmp, "file": str(file), "filename": filename,
                      "key": key, "expires": time.time() + PREPARED_TTL,
+                     "last_access": time.time(),
                      "size_bytes": size_bytes,
                      "size_mb": round(size_bytes / 1_000_000, 1)}
             with PREPARED_LOCK:
                 PREPARED[token] = entry
                 PREPARED_BY_KEY[key] = token
-                _evict_prepared_locked(keep_token=token)
+                evicted_dirs = _evict_prepared_locked(keep_token=token)
+            for d in evicted_dirs:
+                shutil.rmtree(d, ignore_errors=True)
             flight["token"] = token
             return token, entry, False
         except ValueError as e:
@@ -939,22 +995,34 @@ def rate_ok(ip):
         return True
 
 
-# -- static file cache (raw + gzipped) --------------------------------------
-STATIC_CACHE = {}
+# -- static file cache (raw + gzipped, bounded LRU) -------------------------
+STATIC_CACHE = OrderedDict()   # path -> (mtime, body, gz, etag)
 STATIC_LOCK = threading.Lock()
+STATIC_CACHE_MAX = 32
+STATIC_CACHE_MAX_BYTES = 5 * 1024 * 1024   # bari file RAM mein nahi rakho
+STATIC_EXTS = {".css", ".js", ".mjs", ".png", ".jpg", ".jpeg", ".gif",
+               ".webp", ".avif", ".svg", ".ico", ".woff", ".woff2",
+               ".ttf", ".otf"}
 
 
 def static_bytes(target):
-    mtime = target.stat().st_mtime
+    st = target.stat()
+    mtime = st.st_mtime
     with STATIC_LOCK:
         hit = STATIC_CACHE.get(str(target))
         if hit and hit[0] == mtime:
-            return hit[1], hit[2]
+            STATIC_CACHE.move_to_end(str(target))
+            return hit[1], hit[2], hit[3]
     body = target.read_bytes()
     gz = gzip.compress(body, compresslevel=6) if len(body) > 1024 else None
-    with STATIC_LOCK:
-        STATIC_CACHE[str(target)] = (mtime, body, gz)
-    return body, gz
+    etag = '"%x-%x"' % (int(mtime * 1000), len(body))
+    if len(body) <= STATIC_CACHE_MAX_BYTES:
+        with STATIC_LOCK:
+            STATIC_CACHE[str(target)] = (mtime, body, gz, etag)
+            STATIC_CACHE.move_to_end(str(target))
+            while len(STATIC_CACHE) > STATIC_CACHE_MAX:
+                STATIC_CACHE.popitem(last=False)
+    return body, gz, etag
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1023,6 +1091,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/api/health":
+            sweep_expired()   # throttled 60s; aam health par no-op
             with INFO_CACHE_LOCK:
                 cache_n = len(INFO_CACHE)
             with PREPARED_LOCK:
@@ -1082,15 +1151,18 @@ class Handler(BaseHTTPRequestHandler):
                 _LAST_CLEAR = now
             return self.send_json({"ok": True, "version": VERSION,
                                    "cleared": clear_caches()})
+        # Body PEHLE parho (bounded 64KB): rate-limit/404 par body
+        # unread reh jaye to keep-alive par agli request usi body ko
+        # request line samajh kar zehreeli ho jati thi.
+        body = self.read_body()
+        if body is None:
+            return self.send_json({"error": "Request bohat bari hai."}, 413)
         if parsed.path not in ("/api/info", "/api/prepare"):
             return self.send_json({"error": "Not found."}, 404)
         if not rate_ok(self.client_ip()):
             return self.send_json(
                 {"error": "Bohat zyada requests ho gayi hain. "
                           "Ek minute baad dobara try karo."}, 429)
-        body = self.read_body()
-        if body is None:
-            return self.send_json({"error": "Request bohat bari hai."}, 413)
         try:
             data = json.loads(body or b"{}")
             if not isinstance(data, dict):
@@ -1183,6 +1255,8 @@ class Handler(BaseHTTPRequestHandler):
         cleanup_prepared()
         with PREPARED_LOCK:
             entry = PREPARED.get(token)   # reusable until expiry, not popped
+            if entry:
+                entry["last_access"] = time.time()   # LRU touch
         if not entry or entry["expires"] < time.time():
             return self.send_json(
                 {"error": "Ye download expire ho gaya hai. "
@@ -1208,11 +1282,29 @@ class Handler(BaseHTTPRequestHandler):
                 target = PUBLIC / "index.html"
             if not target.is_file():
                 return self.send_json({"error": "Frontend not found."}, 404)
-            body, gz = static_bytes(target)
+            body, gz, etag = static_bytes(target)
         except (OSError, ValueError):
             # Null byte / bohat lamba path / beech mein gayab file:
             # saaf 404, handler crash nahi.
             return self.send_json({"error": "Not found."}, 404)
+        # HTML no-cache (naya page foran) lekin ETag se 304 revalidation:
+        # 200 log dobara aayen to poora page nahi, chhota 304 jata hai.
+        # Static asset (css/js/img/font) lambi cache, gate jaisi.
+        is_html = target.suffix.lower() in (".html", ".htm")
+        cache_ctl = ("no-cache" if is_html else
+                     "public, max-age=604800, stale-while-revalidate=86400"
+                     if target.suffix.lower() in STATIC_EXTS else "no-cache")
+        if (self.headers.get("If-None-Match") or "").strip() in (etag, "*"):
+            try:
+                self.send_response(304)
+                self.cors()
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", cache_ctl)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
         use_gz = bool(gz) and "gzip" in (self.headers.get("Accept-Encoding") or "")
         payload = gz if use_gz else body
         try:
@@ -1224,7 +1316,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Encoding", "gzip")
                 self.send_header("Vary", "Accept-Encoding")
             self.send_header("Content-Length", str(len(payload)))
-            self.send_header("Cache-Control", "no-cache")
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", cache_ctl)
             self.end_headers()
             if self.command != "HEAD":
                 self.wfile.write(payload)
