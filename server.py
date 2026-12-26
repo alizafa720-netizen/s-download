@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""S Download backend v12: frontend + /api/info + /api/prepare + /api/file.
+"""S Download backend v13: frontend + /api/info + /api/prepare + /api/file.
+v13: PO-token provider isi server par khud bootstrap hota hai (Wispbyte
+Python image mein node nahi hota): background thread official Node 22
+tarball checksum-verify karke lata hai, bgutil 2.0.2 server setup karke
+127.0.0.1:4416 par chalata hai, gir jaye to dobara uthata hai. Backend
+is dauran chalta rehta hai; health mein pot_bootstrap asal haal batata
+hai. Node mil jane par yt-dlp ko JS runtime bhi wahi milta hai.
 v12: YouTube bot-check par alternate player-client fallback (tv,
 android_vr, ios, web_safari; hadd 4 attempts/~90s), phir honest error.
 v11 (200-user strong):
@@ -41,6 +47,10 @@ downloads at full speed — that needs paid, scaled-out hosting.
 """
 import copy
 import gzip
+import tarfile
+import subprocess
+import platform as _platform
+import hashlib
 import html as html_lib
 import json
 import os
@@ -96,10 +106,12 @@ RATE_MAX_IPS = 10000                # rate table ki hard had (memory)
 INFO_WAIT_TOTAL = 180               # coalesce waiter ki kul had, phir 429
 PREPARE_WAIT_TOTAL = 900            # prepare waiter ki kul had, phir 429
 PREPARED_MAX_FILES = env_int("PREPARED_MAX_FILES", 24, 1, 200)
-PREPARED_MAX_MB = env_int("PREPARED_MAX_MB", 2048, 100, 20000)
+# Disk kul 1GB hai aur POT runtime (node+bgutil) ~250MB leta hai,
+# is liye prepared cache ki hadd 512MB (pehle 2048 disk se zyada thi).
+PREPARED_MAX_MB = env_int("PREPARED_MAX_MB", 512, 100, 20000)
 CLEAR_CACHE_COOLDOWN = 10           # seconds; baar-baar clear abuse rok
 MAX_BODY = 65536
-VERSION = "12"
+VERSION = "13"
 # Optional bgutil PO-token provider (separate local HTTP server). When it
 # answers /ping, YouTube extraction routes through it; when it is absent
 # or down, extraction proceeds exactly as before. NOTE: a PO token does
@@ -152,6 +164,213 @@ def pot_cached():
         return bool(_POT_STATE["ok"])
 
 
+# --- PO-token provider bootstrap (v13) -----------------------------------
+# Wispbyte Python image mein node nahi hota, is liye bgutil provider kabhi
+# chalta hi nahi tha (pot:false) aur YouTube ko traffic bot jaisa lagta
+# tha. Ab server khud, background mein, official Node tarball la kar
+# (checksum SHASUMS256.txt se verify), bgutil server setup karke local
+# 127.0.0.1 par chalata hai. Kuch bhi fail ho to backend waisay hi chalta
+# rehta hai jaisay pehle tha; health pot_bootstrap mein asal haal deta hai.
+# Koi cookie/proxy/login nahi — token isi server ki IP se banta hai.
+POT_BOOTSTRAP = os.environ.get("POT_BOOTSTRAP", "1").strip() not in (
+    "0", "false", "no")
+BGUTIL_VERSION = "2.0.2"  # requirements.txt plugin pin se match lazmi
+NODE_VERSION = "22.14.0"
+_POT_BOOT = {"state": "off", "node": None}
+_POT_BOOT_LOCK = threading.Lock()
+
+
+def _pot_boot_set(state, node=None):
+    with _POT_BOOT_LOCK:
+        _POT_BOOT["state"] = state
+        if node:
+            _POT_BOOT["node"] = node
+
+
+def pot_bootstrap_state():
+    with _POT_BOOT_LOCK:
+        return _POT_BOOT["state"]
+
+
+def js_node_path():
+    """yt-dlp JS runtime ke liye node: PATH wala, warna bootstrap wala."""
+    with _POT_BOOT_LOCK:
+        node = _POT_BOOT["node"]
+    if node and os.path.isfile(node):
+        return node
+    return shutil.which("node")
+
+
+def _pot_runtime_dir():
+    custom = os.environ.get("POT_RUNTIME_DIR", "").strip()
+    candidates = [custom] if custom else []
+    candidates += [str(Path(__file__).resolve().parent / ".pot-runtime"),
+                   str(Path(tempfile.gettempdir()) / "s-download-pot")]
+    for cand in candidates:
+        try:
+            Path(cand).mkdir(parents=True, exist_ok=True)
+            probe = Path(cand) / ".write-probe"
+            probe.write_text("ok")
+            probe.unlink()
+            return Path(cand)
+        except Exception:
+            continue
+    return None
+
+
+def _node_arch(machine=None):
+    machine = (machine or _platform.machine()).lower()
+    return {"x86_64": "x64", "amd64": "x64",
+            "aarch64": "arm64", "arm64": "arm64"}.get(machine)
+
+
+def _parse_shasums(text, filename):
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1].lstrip("*") == filename:
+            return parts[0].lower()
+    return None
+
+
+def _download(url, dest, timeout=300):
+    req = urllib.request.Request(url, headers={"User-Agent": "s-download"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp, \
+            open(dest, "wb") as fh:
+        shutil.copyfileobj(resp, fh, 1024 * 256)
+
+
+def _ensure_node(runtime):
+    found = shutil.which("node")
+    if found:
+        return found
+    cached = runtime / "node" / "bin" / "node"
+    if cached.is_file():
+        return str(cached)
+    arch = _node_arch()
+    if not arch:
+        raise RuntimeError(f"node ke liye arch nahi mila: {_platform.machine()}")
+    name = f"node-v{NODE_VERSION}-linux-{arch}.tar.xz"
+    base = f"https://nodejs.org/dist/v{NODE_VERSION}"
+    sums_req = urllib.request.Request(
+        f"{base}/SHASUMS256.txt", headers={"User-Agent": "s-download"})
+    with urllib.request.urlopen(sums_req, timeout=60) as resp:
+        expected = _parse_shasums(resp.read().decode(), name)
+    if not expected:
+        raise RuntimeError("node checksum list mein file nahi mili")
+    tarball = runtime / name
+    _download(f"{base}/{name}", tarball)
+    digest = hashlib.sha256(tarball.read_bytes()).hexdigest()
+    if digest != expected:
+        tarball.unlink(missing_ok=True)
+        raise RuntimeError("node tarball checksum match nahi hua")
+    prefix = f"node-v{NODE_VERSION}-linux-{arch}/"
+    keep = (prefix + "bin/node", prefix + "lib/node_modules/npm/")
+    with tarfile.open(tarball, "r:xz") as tf:
+        for member in tf.getmembers():
+            if not (member.name == keep[0]
+                    or member.name.startswith(keep[1])):
+                continue
+            member.name = member.name[len(prefix):]
+            tf.extract(member, runtime / "node", filter="data")
+    tarball.unlink(missing_ok=True)
+    cached.chmod(0o755)
+    if not cached.is_file():
+        raise RuntimeError("node extract ke baad nahi mila")
+    return str(cached)
+
+
+def _ensure_bgutil(runtime, node):
+    server_dir = runtime / "bgutil" / "server"
+    if (server_dir / "build" / "main.js").is_file():
+        return server_dir
+    tarball = runtime / f"bgutil-{BGUTIL_VERSION}.tar.gz"
+    _download("https://codeload.github.com/Brainicism/"
+              f"bgutil-ytdlp-pot-provider/tar.gz/refs/tags/{BGUTIL_VERSION}",
+              tarball)
+    dest = runtime / "bgutil-src"
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True)
+    with tarfile.open(tarball, "r:gz") as tf:
+        tf.extractall(dest, filter="data")
+    tarball.unlink(missing_ok=True)
+    roots = [d for d in dest.iterdir() if d.is_dir()]
+    if not roots:
+        raise RuntimeError("bgutil source khali nikla")
+    src_server = roots[0] / "server"
+    npm_cli = (Path(node).resolve().parent.parent
+               / "lib" / "node_modules" / "npm" / "bin" / "npm-cli.js")
+    if not npm_cli.is_file():
+        raise RuntimeError("npm nahi mila, bgutil setup nahi ho sakta")
+    env = dict(os.environ, npm_config_cache=str(runtime / "npm-cache"),
+               HOME=str(runtime))
+    for cmd in ([node, str(npm_cli), "ci", "--no-audit", "--no-fund"],
+                [node, str(npm_cli), "exec", "--", "tsc"],
+                [node, str(npm_cli), "prune", "--omit=dev",
+                 "--no-audit", "--no-fund"]):
+        subprocess.run(cmd, cwd=src_server, env=env, check=True,
+                       timeout=900, capture_output=True, text=True)
+    target = runtime / "bgutil"
+    if target.exists():
+        shutil.rmtree(target)
+    shutil.move(str(roots[0]), str(target))
+    shutil.rmtree(dest, ignore_errors=True)
+    # Disk sirf 1GB hai: npm cache setup ke baad zaroori nahi.
+    shutil.rmtree(runtime / "npm-cache", ignore_errors=True)
+    if not (server_dir / "build" / "main.js").is_file():
+        raise RuntimeError("bgutil build ke baad main.js nahi mila")
+    return server_dir
+
+
+def _pot_bootstrap_worker():
+    try:
+        if pot_available():
+            _pot_boot_set("ready", shutil.which("node"))
+            return
+        _pot_boot_set("starting")
+        runtime = _pot_runtime_dir()
+        if runtime is None:
+            raise RuntimeError("runtime folder likhne ke liye nahi mila")
+        node = _ensure_node(runtime)
+        _pot_boot_set("starting", node)
+        server_dir = _ensure_bgutil(runtime, node)
+        port = urllib.parse.urlparse(POT_BASE_URL).port or 4416
+        env = dict(os.environ,
+                   NODE_OPTIONS="--max-old-space-size=160",
+                   HOME=str(runtime))
+        while True:
+            proc = subprocess.Popen(
+                [node, "build/main.js", "--host", "127.0.0.1",
+                 "--port", str(port)],
+                cwd=server_dir, env=env,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            for _ in range(60):
+                if pot_available():
+                    _pot_boot_set("ready", node)
+                    break
+                if proc.poll() is not None:
+                    break
+                time.sleep(2)
+            proc.wait()
+            _pot_boot_set("starting", node)
+            print("PO-token provider band ho gaya, dobara utha raha hoon",
+                  flush=True)
+            time.sleep(10)
+    except Exception as exc:
+        _pot_boot_set("failed")
+        print(f"PO-token bootstrap fail: {exc}", flush=True)
+
+
+def start_pot_bootstrap():
+    if not POT_BOOTSTRAP:
+        _pot_boot_set("off")
+        return None
+    thread = threading.Thread(target=_pot_bootstrap_worker, daemon=True,
+                              name="pot-bootstrap")
+    thread.start()
+    return thread
+
+
 def youtube_opts(opts, use_pot=True):
     """Add PO-token provider args for YouTube when the provider is up.
 
@@ -171,7 +390,7 @@ def youtube_opts(opts, use_pot=True):
             "youtubepot-bgutilhttp": {"base_url": [POT_BASE_URL]},
             "youtube": {"player_client": list(YT_PLAYER_CLIENTS)},
         }
-        node = shutil.which("node")
+        node = js_node_path()
         if node:
             opts["js_runtimes"] = {"node": {"path": node}}
         return True
@@ -306,16 +525,20 @@ def _extract_once(url, platform, download, outtmpl, fmt, use_pot,
         # the quality ladder itself comes from the actual format list.
         opts["youtube_include_dash_manifest"] = True
         if player_clients:
-            # Fallback attempt: sirf ye client, POT nahi (POT mweb ke
-            # liye hai, pehle attempt mein try ho chuka). Retries kam
-            # taake har attempt jaldi khatam ho, user atka na rahe.
+            # Fallback attempt: sirf ye client; POT provider up ho to
+            # token is client ko bhi do (tv/web_safari bhi token lete
+            # hain). Retries kam taake har attempt jaldi khatam ho.
             opts["retries"] = 1
             opts["socket_timeout"] = 15
             opts["extractor_args"] = {
                 "youtube": {"player_client": list(player_clients)}}
+            if use_pot and pot_available():
+                opts["extractor_args"]["youtubepot-bgutilhttp"] = {
+                    "base_url": [POT_BASE_URL]}
+                pot_used = True
             if YT_SLEEP_REQUESTS > 0:
                 opts["sleep_interval_requests"] = YT_SLEEP_REQUESTS
-            node = shutil.which("node")
+            node = js_node_path()
             if node:
                 opts["js_runtimes"] = {"node": {"path": node}}
         else:
@@ -364,7 +587,7 @@ def extract(url, platform=None, download=False, outtmpl=None, fmt=None):
             attempts += 1
             try:
                 info, _ = _extract_once(
-                    url, platform, download, outtmpl, fmt, use_pot=False,
+                    url, platform, download, outtmpl, fmt, use_pot=True,
                     player_clients=clients)
                 return info
             except Exception as fb_exc:
@@ -1273,7 +1496,8 @@ class Handler(BaseHTTPRequestHandler):
                 "info_inflight": info_inflight,
                 "info_waiting": info_waiting,
                 "prepare_waiting": prepare_waiting,
-                "pot": pot_cached()})
+                "pot": pot_cached(),
+                "pot_bootstrap": pot_bootstrap_state()})
         if parsed.path == "/api/download":
             return self.handle_download(urllib.parse.parse_qs(parsed.query))
         if parsed.path == "/api/file":
@@ -1574,6 +1798,7 @@ class Server(ThreadingHTTPServer):
 
 if __name__ == "__main__":
     sweep_orphan_tmp()
+    start_pot_bootstrap()
     print(f"S Download v{VERSION} listening on 0.0.0.0:{PORT} "
           f"(yt-dlp {YT_DLP_VERSION}, prepare slots {PREPARE_SLOTS})",
           flush=True)

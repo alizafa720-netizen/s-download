@@ -360,7 +360,7 @@ finally:
     srv.shutdown()
 
 # ---- v10: LRU + sliding TTL + static ETag/cache + keep-alive body ----
-ok(server.VERSION == "12", "version 12")
+ok(server.VERSION == "13", "version 13")
 server.INFO_CACHE.clear(); server.INFO_RAW.clear()
 orig_cap = server.INFO_CACHE_MAX; server.INFO_CACHE_MAX = 3
 for i in range(3):
@@ -460,7 +460,7 @@ try:
     ok(r.status == 404, "unknown POST JSON 404")
     conn.request("GET", "/api/health")
     r = conn.getresponse(); health = json.loads(r.read())
-    ok(r.status == 200 and health["version"] == "12",
+    ok(r.status == 200 and health["version"] == "13",
        "keep-alive saaf: body ke baad agli request sahi")
     conn.close()
     # 200 page users dobara, ETag revalidation ke saath
@@ -532,7 +532,7 @@ try:
     with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health",
                                 timeout=5) as resp:
         raw_health = resp.read(); health = json.loads(raw_health)
-    ok(time.time() - t0 < 1 and health["version"] == "12"
+    ok(time.time() - t0 < 1 and health["version"] == "13"
        and "info_waiting" in health and "prepare_waiting" in health,
        "health foran + waiting counts sach")
     ok(b'"ok":true' in raw_health, "compact JSON (fazool spaces nahi)")
@@ -644,6 +644,45 @@ try:
     ok(len(seen) == 1, "YouTube ke ilawa platform par fallback nahi")
 finally:
     server._extract_once, server.pot_available = _orig_once, _orig_pot
+
+# --- PO-token bootstrap helpers (v13) ---
+ok(server._node_arch("x86_64") == "x64"
+   and server._node_arch("aarch64") == "arm64"
+   and server._node_arch("sparc") is None,
+   "pot bootstrap: arch mapping sahi, ajnabi arch par None")
+sums = "abc123  node-v22.14.0-linux-x64.tar.xz\ndef456 *other.tar.xz\n"
+ok(server._parse_shasums(sums, "node-v22.14.0-linux-x64.tar.xz") == "abc123"
+   and server._parse_shasums(sums, "missing.tar.xz") is None,
+   "pot bootstrap: SHASUMS256 parse sahi")
+ok(server.BGUTIL_VERSION == "2.0.2",
+   "pot bootstrap: bgutil version plugin pin se match")
+orig_boot = server.POT_BOOTSTRAP
+server.POT_BOOTSTRAP = False
+ok(server.start_pot_bootstrap() is None
+   and server.pot_bootstrap_state() == "off",
+   "pot bootstrap: band rakha jaye to thread nahi uthta")
+server.POT_BOOTSTRAP = orig_boot
+# fallback attempt mein POT provider up ho to token args lagte hain
+captured = {}
+class _FakeYDL:
+    def __init__(self, opts): captured.update(opts)
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def extract_info(self, url, download=False, process=False):
+        return {"id": "x", "formats": []}
+orig_ydl, orig_pot = server.yt_dlp.YoutubeDL, server.pot_available
+server.yt_dlp.YoutubeDL = _FakeYDL
+server.pot_available = lambda: True
+try:
+    info, pot_used = server._extract_once(
+        "https://www.youtube.com/shorts/abhXEhohduU", "YouTube",
+        False, None, None, use_pot=True, player_clients=["tv"])
+    ok(pot_used and captured["extractor_args"]["youtube"]["player_client"]
+       == ["tv"] and "youtubepot-bgutilhttp" in captured["extractor_args"],
+       "fallback client ko bhi PO token milta hai jab provider up ho")
+finally:
+    server.yt_dlp.YoutubeDL, server.pot_available = orig_ydl, orig_pot
+
 
 print(f"\n{'ALL PASS' if not fails else 'FAILURES: ' + str(fails)}")
 sys.exit(1 if fails else 0)
