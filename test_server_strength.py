@@ -360,7 +360,7 @@ finally:
     srv.shutdown()
 
 # ---- v10: LRU + sliding TTL + static ETag/cache + keep-alive body ----
-ok(server.VERSION == "16", "version 16")
+ok(server.VERSION == "17", "version 17")
 server.INFO_CACHE.clear(); server.INFO_RAW.clear()
 orig_cap = server.INFO_CACHE_MAX; server.INFO_CACHE_MAX = 3
 for i in range(3):
@@ -460,7 +460,7 @@ try:
     ok(r.status == 404, "unknown POST JSON 404")
     conn.request("GET", "/api/health")
     r = conn.getresponse(); health = json.loads(r.read())
-    ok(r.status == 200 and health["version"] == "16",
+    ok(r.status == 200 and health["version"] == "17",
        "keep-alive saaf: body ke baad agli request sahi")
     conn.close()
     # 200 page users dobara, ETag revalidation ke saath
@@ -532,7 +532,7 @@ try:
     with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health",
                                 timeout=5) as resp:
         raw_health = resp.read(); health = json.loads(raw_health)
-    ok(time.time() - t0 < 1 and health["version"] == "16"
+    ok(time.time() - t0 < 1 and health["version"] == "17"
        and "info_waiting" in health and "prepare_waiting" in health,
        "health foran + waiting counts sach")
     ok(b'"ok":true' in raw_health, "compact JSON (fazool spaces nahi)")
@@ -851,6 +851,21 @@ try:
        "v16: pre-prepare default quality shuru")
     time.sleep(0.3)
     ok(_prepared == [(URL, "22")], "v16: pre-prepare asal call hui")
+finally:
+    server.prepare_cached = _orig_prepare_cached
+
+# v17: top quality hadd se bari ho to hadd ke andar wali + chhoti tayyar
+_prepared2 = []
+try:
+    server.prepare_cached = lambda u, f: _prepared2.append((u, f))
+    ok(server._maybe_preprepare(URL, {"cached": False, "qualities": [
+        {"format_id": "2160", "size_mb": 240},
+        {"format_id": "1080", "size_mb": 55},
+        {"format_id": "720", "size_mb": 24}]}) is True,
+       "v17: bari top ke bawajood pre-prepare shuru")
+    time.sleep(0.4)
+    ok(_prepared2 == [(URL, "1080"), (URL, "720")],
+       "v17: hadd wali + chhoti quality tayyar")
 finally:
     server.prepare_cached = _orig_prepare_cached
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""S Download backend v16: frontend + /api/info + /api/prepare + /api/file.
+"""S Download backend v17: frontend + /api/info + /api/prepare + /api/file.
 v16 AUR FULL FAST: (1) visionos tez rastay par sleep nahi (naap local
 ~0.3s bachat, POT/fallback par human pacing waisi hi); (2) YouTube
 adaptive download video+audio parallel range chunks mein (4 workers,
@@ -131,7 +131,7 @@ PREPARED_MAX_FILES = env_int("PREPARED_MAX_FILES", 24, 1, 200)
 PREPARED_MAX_MB = env_int("PREPARED_MAX_MB", 512, 100, 20000)
 CLEAR_CACHE_COOLDOWN = 10           # seconds; baar-baar clear abuse rok
 MAX_BODY = 65536
-VERSION = "16"
+VERSION = "17"
 # v16 pre-prepare: fresh info ke baad default quality pehle se tayyar.
 PREPREPARE = os.environ.get("PREPREPARE", "1").strip() not in (
     "0", "false", "no")
@@ -1667,22 +1667,40 @@ def _maybe_preprepare(url, payload):
     qualities = payload.get("qualities") or []
     if not qualities:
         return False
-    top = qualities[0]
-    size = top.get("size_mb")
-    if not size or size > PREPREPARE_MAX_MB:
+    # v17: sab se bari quality 60MB se upar ho to pehle pre-prepare
+    # hota hi nahi tha aur user ko poora intezar padta tha. Ab hadd ke
+    # andar sab se bari quality + us ke baad ek chhoti (<=25MB) quality
+    # bari bari tayyar hoti hai — jo bhi chune, tayyar milne ka chance.
+    picks = []
+    for q in qualities:
+        size = q.get("size_mb")
+        if size and size <= PREPREPARE_MAX_MB:
+            picks.append(q)
+            break
+    for q in qualities:
+        size = q.get("size_mb")
+        if (size and size <= 25 and q not in picks):
+            picks.append(q)
+            break
+    if not picks:
         return False
     with PREPARED_LOCK:
         if PREPARE_ACTIVE > 0:
             return False
-        key = (normalize_url(url), top["format_id"])
-        if key in PREPARE_INFLIGHT or key in PREPARED_BY_KEY:
+        picks = [q for q in picks
+                 if (normalize_url(url), q["format_id"])
+                 not in PREPARE_INFLIGHT
+                 and (normalize_url(url), q["format_id"])
+                 not in PREPARED_BY_KEY]
+        if not picks:
             return False
     if not _PREPREPARE_SEM.acquire(blocking=False):
         return False
 
     def run():
         try:
-            prepare_cached(url, top["format_id"])
+            for q in picks:
+                prepare_cached(url, q["format_id"])
         except Exception as exc:
             print("pre-prepare fail (khamosh):", exc, flush=True)
         finally:
