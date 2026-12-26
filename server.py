@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""S Download backend v13: frontend + /api/info + /api/prepare + /api/file.
+"""S Download backend v14: frontend + /api/info + /api/prepare + /api/file.
+v14: v13 bootstrap live fail fix — npm ke child scripts (canvas/@swc
+install) `node` ko PATH mein dhoondte hain, Wispbyte par bootstrap node
+PATH mein nahi tha, npm ci exit 127 par gira. Ab har bootstrap step ke
+env PATH mein node bin sab se pehle, node --version self-check, aur
+fail par asal error output health (pot_error) + log mein.
 v13: PO-token provider isi server par khud bootstrap hota hai (Wispbyte
 Python image mein node nahi hota): background thread official Node 22
 tarball checksum-verify karke lata hai, bgutil 2.0.2 server setup karke
@@ -111,7 +116,7 @@ PREPARED_MAX_FILES = env_int("PREPARED_MAX_FILES", 24, 1, 200)
 PREPARED_MAX_MB = env_int("PREPARED_MAX_MB", 512, 100, 20000)
 CLEAR_CACHE_COOLDOWN = 10           # seconds; baar-baar clear abuse rok
 MAX_BODY = 65536
-VERSION = "13"
+VERSION = "14"
 # Optional bgutil PO-token provider (separate local HTTP server). When it
 # answers /ping, YouTube extraction routes through it; when it is absent
 # or down, extraction proceeds exactly as before. NOTE: a PO token does
@@ -176,20 +181,63 @@ POT_BOOTSTRAP = os.environ.get("POT_BOOTSTRAP", "1").strip() not in (
     "0", "false", "no")
 BGUTIL_VERSION = "2.0.2"  # requirements.txt plugin pin se match lazmi
 NODE_VERSION = "22.14.0"
-_POT_BOOT = {"state": "off", "node": None}
+_POT_BOOT = {"state": "off", "node": None, "error": None}
 _POT_BOOT_LOCK = threading.Lock()
 
 
-def _pot_boot_set(state, node=None):
+def _pot_boot_set(state, node=None, error=None):
     with _POT_BOOT_LOCK:
         _POT_BOOT["state"] = state
         if node:
             _POT_BOOT["node"] = node
+        if error is not None:
+            _POT_BOOT["error"] = error
+        elif state in ("starting", "ready"):
+            _POT_BOOT["error"] = None
 
 
 def pot_bootstrap_state():
     with _POT_BOOT_LOCK:
         return _POT_BOOT["state"]
+
+
+def pot_bootstrap_error():
+    """Health ke liye aakhri bootstrap fail ki asal wajah (chhoti)."""
+    with _POT_BOOT_LOCK:
+        return _POT_BOOT["error"]
+
+
+def _node_env(node, **extra):
+    """Bootstrap env: node bin PATH mein sab se pehle.
+
+    npm ke lifecycle scripts (canvas, @swc/core install) `node` ko
+    PATH se uthate hain; bootstrap node PATH mein na ho to sh
+    "node: not found" exit 127 deta hai (v13 live fail ki wajah)."""
+    node_bin = str(Path(node).resolve().parent)
+    path = os.environ.get("PATH", "")
+    env = dict(os.environ,
+               PATH=node_bin + (os.pathsep + path if path else ""))
+    env.update(extra)
+    return env
+
+
+def _run_bootstrap_step(name, cmd, cwd, env, timeout=900):
+    """Step chalao; fail par asal output error mein (sirf exit code nahi)."""
+    try:
+        return subprocess.run(cmd, cwd=cwd, env=env, check=True,
+                              timeout=timeout, capture_output=True,
+                              text=True)
+    except subprocess.CalledProcessError as exc:
+        tail = ((exc.stdout or "") + "\n" + (exc.stderr or "")).strip()
+        raise RuntimeError(
+            f"{name} fail exit {exc.returncode}: {tail[-1200:]}") from exc
+    except subprocess.TimeoutExpired as exc:
+        tail = ((exc.stdout or b"") if isinstance(exc.stdout, bytes)
+                else (exc.stdout or ""))
+        if isinstance(tail, bytes):
+            tail = tail.decode(errors="replace")
+        raise RuntimeError(
+            f"{name} timeout {timeout}s: {tail.strip()[-600:]}") from exc
 
 
 def js_node_path():
@@ -239,13 +287,33 @@ def _download(url, dest, timeout=300):
         shutil.copyfileobj(resp, fh, 1024 * 256)
 
 
+def _check_node(node):
+    """node --version self-check; na chale to asal wajah error mein."""
+    try:
+        out = subprocess.run([node, "--version"], capture_output=True,
+                             text=True, timeout=30)
+    except OSError as exc:
+        raise RuntimeError(f"node chal hi nahi raha ({node}): {exc}")
+    if out.returncode != 0 or not out.stdout.strip().startswith("v"):
+        raise RuntimeError(
+            f"node --version fail exit {out.returncode}: "
+            f"{(out.stdout + out.stderr).strip()[-400:]}")
+    return out.stdout.strip()
+
+
 def _ensure_node(runtime):
     found = shutil.which("node")
     if found:
+        _check_node(found)
         return found
     cached = runtime / "node" / "bin" / "node"
     if cached.is_file():
-        return str(cached)
+        try:
+            _check_node(str(cached))
+            return str(cached)
+        except RuntimeError:
+            # Aadha/kharab cached node: saaf karke dobara lao.
+            shutil.rmtree(runtime / "node", ignore_errors=True)
     arch = _node_arch()
     if not arch:
         raise RuntimeError(f"node ke liye arch nahi mila: {_platform.machine()}")
@@ -276,6 +344,7 @@ def _ensure_node(runtime):
     cached.chmod(0o755)
     if not cached.is_file():
         raise RuntimeError("node extract ke baad nahi mila")
+    _check_node(str(cached))
     return str(cached)
 
 
@@ -302,14 +371,15 @@ def _ensure_bgutil(runtime, node):
                / "lib" / "node_modules" / "npm" / "bin" / "npm-cli.js")
     if not npm_cli.is_file():
         raise RuntimeError("npm nahi mila, bgutil setup nahi ho sakta")
-    env = dict(os.environ, npm_config_cache=str(runtime / "npm-cache"),
-               HOME=str(runtime))
-    for cmd in ([node, str(npm_cli), "ci", "--no-audit", "--no-fund"],
-                [node, str(npm_cli), "exec", "--", "tsc"],
-                [node, str(npm_cli), "prune", "--omit=dev",
-                 "--no-audit", "--no-fund"]):
-        subprocess.run(cmd, cwd=src_server, env=env, check=True,
-                       timeout=900, capture_output=True, text=True)
+    env = _node_env(node, npm_config_cache=str(runtime / "npm-cache"),
+                    HOME=str(runtime))
+    for name, cmd in (
+            ("npm ci", [node, str(npm_cli), "ci",
+                        "--no-audit", "--no-fund"]),
+            ("tsc build", [node, str(npm_cli), "exec", "--", "tsc"]),
+            ("npm prune", [node, str(npm_cli), "prune", "--omit=dev",
+                           "--no-audit", "--no-fund"])):
+        _run_bootstrap_step(name, cmd, src_server, env)
     target = runtime / "bgutil"
     if target.exists():
         shutil.rmtree(target)
@@ -322,7 +392,7 @@ def _ensure_bgutil(runtime, node):
     return server_dir
 
 
-def _pot_bootstrap_worker():
+def _pot_bootstrap_once():
     try:
         if pot_available():
             _pot_boot_set("ready", shutil.which("node"))
@@ -335,9 +405,9 @@ def _pot_bootstrap_worker():
         _pot_boot_set("starting", node)
         server_dir = _ensure_bgutil(runtime, node)
         port = urllib.parse.urlparse(POT_BASE_URL).port or 4416
-        env = dict(os.environ,
-                   NODE_OPTIONS="--max-old-space-size=160",
-                   HOME=str(runtime))
+        env = _node_env(node,
+                        NODE_OPTIONS="--max-old-space-size=160",
+                        HOME=str(runtime))
         while True:
             proc = subprocess.Popen(
                 [node, "build/main.js", "--host", "127.0.0.1",
@@ -357,8 +427,21 @@ def _pot_bootstrap_worker():
                   flush=True)
             time.sleep(10)
     except Exception as exc:
-        _pot_boot_set("failed")
+        _pot_boot_set("failed", error=str(exc)[-1200:])
         print(f"PO-token bootstrap fail: {exc}", flush=True)
+        raise
+
+
+def _pot_bootstrap_worker():
+    # Transient fail (network/disk) par hamesha band na rahe: 3 koshish.
+    for attempt in range(3):
+        try:
+            _pot_bootstrap_once()
+            return
+        except Exception:
+            if attempt == 2:
+                return
+            time.sleep(60)
 
 
 def start_pot_bootstrap():
@@ -1497,7 +1580,8 @@ class Handler(BaseHTTPRequestHandler):
                 "info_waiting": info_waiting,
                 "prepare_waiting": prepare_waiting,
                 "pot": pot_cached(),
-                "pot_bootstrap": pot_bootstrap_state()})
+                "pot_bootstrap": pot_bootstrap_state(),
+                "pot_error": pot_bootstrap_error()})
         if parsed.path == "/api/download":
             return self.handle_download(urllib.parse.parse_qs(parsed.query))
         if parsed.path == "/api/file":

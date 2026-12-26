@@ -360,7 +360,7 @@ finally:
     srv.shutdown()
 
 # ---- v10: LRU + sliding TTL + static ETag/cache + keep-alive body ----
-ok(server.VERSION == "13", "version 13")
+ok(server.VERSION == "14", "version 14")
 server.INFO_CACHE.clear(); server.INFO_RAW.clear()
 orig_cap = server.INFO_CACHE_MAX; server.INFO_CACHE_MAX = 3
 for i in range(3):
@@ -460,7 +460,7 @@ try:
     ok(r.status == 404, "unknown POST JSON 404")
     conn.request("GET", "/api/health")
     r = conn.getresponse(); health = json.loads(r.read())
-    ok(r.status == 200 and health["version"] == "13",
+    ok(r.status == 200 and health["version"] == "14",
        "keep-alive saaf: body ke baad agli request sahi")
     conn.close()
     # 200 page users dobara, ETag revalidation ke saath
@@ -532,7 +532,7 @@ try:
     with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health",
                                 timeout=5) as resp:
         raw_health = resp.read(); health = json.loads(raw_health)
-    ok(time.time() - t0 < 1 and health["version"] == "13"
+    ok(time.time() - t0 < 1 and health["version"] == "14"
        and "info_waiting" in health and "prepare_waiting" in health,
        "health foran + waiting counts sach")
     ok(b'"ok":true' in raw_health, "compact JSON (fazool spaces nahi)")
@@ -662,6 +662,44 @@ ok(server.start_pot_bootstrap() is None
    and server.pot_bootstrap_state() == "off",
    "pot bootstrap: band rakha jaye to thread nahi uthta")
 server.POT_BOOTSTRAP = orig_boot
+# v14: node bin PATH mein sab se pehle (npm child scripts node dhoondte
+# hain; na mile to exit 127 — v13 live fail)
+env14 = server._node_env("/x/rt/node/bin/node", HOME="/x/rt")
+ok(env14["PATH"].split(os.pathsep)[0] == "/x/rt/node/bin"
+   and env14["HOME"] == "/x/rt",
+   "pot bootstrap v14: node bin PATH mein pehle")
+# v14: step fail par asal output error mein, sirf exit code nahi
+try:
+    server._run_bootstrap_step(
+        "npm ci", [sys.executable, "-c",
+                   "import sys; print('asal wajah yahan'); sys.exit(127)"],
+        ".", dict(os.environ))
+    ok(False, "pot bootstrap v14: fail step error deta hai")
+except RuntimeError as exc:
+    ok("npm ci fail exit 127" in str(exc)
+       and "asal wajah yahan" in str(exc),
+       "pot bootstrap v14: fail step asal output ke saath")
+# v14: node self-check — chalne wala pass, kharab par wajah ke saath fail
+import tempfile as _tf14, os as _os14
+_fake_node = _os14.path.join(_tf14.mkdtemp(), "node")
+with open(_fake_node, "w") as _fh:
+    _fh.write("#!/bin/sh\necho v22.14.0\n")
+_os14.chmod(_fake_node, 0o755)
+ok(server._check_node(_fake_node) == "v22.14.0",
+   "pot bootstrap v14: node --version self-check pass")
+try:
+    server._check_node("/nonexistent/node")
+    ok(False, "pot bootstrap v14: ghayab node fail")
+except RuntimeError as exc:
+    ok("chal hi nahi raha" in str(exc),
+       "pot bootstrap v14: ghayab node wajah ke saath fail")
+# v14: health error state set/clear
+server._pot_boot_set("failed", error="npm ci fail exit 127: node not found")
+ok(server.pot_bootstrap_error().startswith("npm ci fail"),
+   "pot bootstrap v14: pot_error health ke liye mehfooz")
+server._pot_boot_set("ready")
+ok(server.pot_bootstrap_error() is None,
+   "pot bootstrap v14: ready par purana error saaf")
 # fallback attempt mein POT provider up ho to token args lagte hain
 captured = {}
 class _FakeYDL:
