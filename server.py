@@ -1,5 +1,14 @@
 #!/usr/bin/env python3
-"""S Download backend v10 (200-user strong): frontend + /api/info + /api/prepare + /api/file.
+"""S Download backend v12: frontend + /api/info + /api/prepare + /api/file.
+v12: YouTube bot-check par alternate player-client fallback (tv,
+android_vr, ios, web_safari; hadd 4 attempts/~90s), phir honest error.
+v11 (200-user strong):
+v11: health bilkul halka (sweep background thread mein, health log band,
+locks merge), idle keep-alive timeout 60->15s (file stream par 60s hi),
+TCP_NODELAY, CORS preflight cache (Max-Age), queue full par foran honest
+429 + Retry-After (thread 15s nahi atakta), prepared cleanup throttled,
+raw info double-deepcopy khatam, static If-Modified-Since/weak-ETag 304,
+compact JSON, static gzip-9 (ek baar, cache), stream chunk 256KB.
 v10: LRU info/raw cache + sliding TTL (hard 2h cap), prepared LRU touch
 + rmtree lock ke bahar, throttled expired sweep (health se bhi), static
 ETag/304 + asset lambi cache (HTML no-cache), POST body pehle parho
@@ -37,6 +46,7 @@ import json
 import os
 import re
 import secrets
+import socket
 import shutil
 import tempfile
 import threading
@@ -71,7 +81,12 @@ INFO_CACHE_MAX = 500
 INFO_RAW_MAX = 100                  # raw yt-dlp dicts bhari hote hain (RAM)
 INFO_SLOTS = env_int("INFO_SLOTS", 6, 1, 32)
 INFO_WAIT = 15                      # slot ka intezar, phir honest 429
-MAX_HANDLER_THREADS = env_int("MAX_HANDLER_THREADS", 64, 8, 256)
+MAX_HANDLER_THREADS = env_int("MAX_HANDLER_THREADS", 96, 8, 256)
+# Queue caps: itne leader slot ka intezar kar rahe hon to naye ko foran
+# honest 429 (handler thread 10-15s atka kar page/health nahi rokta;
+# itni lambi queue se waqt par slot milna wese bhi mushkil tha).
+INFO_QUEUE_MAX = env_int("INFO_QUEUE_MAX", 48, 1, 512)
+PREPARE_QUEUE_MAX = env_int("PREPARE_QUEUE_MAX", 16, 1, 512)
 PREPARED_TTL = 30 * 60
 PREPARE_SLOTS = env_int("PREPARE_SLOTS", 4, 1, 16)
 PREPARE_WAIT = 10                   # seconds to wait for a slot before 429
@@ -84,7 +99,7 @@ PREPARED_MAX_FILES = env_int("PREPARED_MAX_FILES", 24, 1, 200)
 PREPARED_MAX_MB = env_int("PREPARED_MAX_MB", 2048, 100, 20000)
 CLEAR_CACHE_COOLDOWN = 10           # seconds; baar-baar clear abuse rok
 MAX_BODY = 65536
-VERSION = "10"
+VERSION = "12"
 # Optional bgutil PO-token provider (separate local HTTP server). When it
 # answers /ping, YouTube extraction routes through it; when it is absent
 # or down, extraction proceeds exactly as before. NOTE: a PO token does
@@ -264,7 +279,19 @@ def friendly_error(exc, platform=None):
     return "Video nahi mil saki. Link check karke dobara try karo."
 
 
-def _extract_once(url, platform, download, outtmpl, fmt, use_pot):
+# Bot-check fallback: pehla tareeqa (default/POT clients) rok jaye to
+# ye client sets bari bari try hote hain. Kuch videos par ek client
+# bot-walled hota hai, doosra chal jata hai. IP-based sakht rok par ye
+# bhi fail ho sakta hai — guarantee nahi, sirf asal doosra mauqa hai.
+# Hadd: kul 4 fallback attempts, kul ~90s; us ke baad honest error.
+YT_FALLBACK_CLIENT_SETS = [["tv"], ["android_vr"], ["ios"],
+                           ["web_safari"], ["mweb"]]
+YT_FALLBACK_MAX = 4
+YT_FALLBACK_DEADLINE = 90  # seconds, saare fallback mila kar
+
+
+def _extract_once(url, platform, download, outtmpl, fmt, use_pot,
+                  player_clients=None):
     """One extraction attempt. Returns (info, pot_was_used)."""
     opts = base_opts()
     opts["nocheckcertificate"] = False
@@ -278,7 +305,21 @@ def _extract_once(url, platform, download, outtmpl, fmt, use_pot):
         # Prefer formats with real filesizes where YouTube offers them;
         # the quality ladder itself comes from the actual format list.
         opts["youtube_include_dash_manifest"] = True
-        pot_used = youtube_opts(opts, use_pot=use_pot)
+        if player_clients:
+            # Fallback attempt: sirf ye client, POT nahi (POT mweb ke
+            # liye hai, pehle attempt mein try ho chuka). Retries kam
+            # taake har attempt jaldi khatam ho, user atka na rahe.
+            opts["retries"] = 1
+            opts["socket_timeout"] = 15
+            opts["extractor_args"] = {
+                "youtube": {"player_client": list(player_clients)}}
+            if YT_SLEEP_REQUESTS > 0:
+                opts["sleep_interval_requests"] = YT_SLEEP_REQUESTS
+            node = shutil.which("node")
+            if node:
+                opts["js_runtimes"] = {"node": {"path": node}}
+        else:
+            pot_used = youtube_opts(opts, use_pot=use_pot)
     with yt_dlp.YoutubeDL(opts) as ydl:
         # process=False: keep the raw format list untouched so the exact
         # quality the user picks can be downloaded later from this same
@@ -297,15 +338,40 @@ def extract(url, platform=None, download=False, outtmpl=None, fmt=None):
                                 use_pot=True)
         return info
     except Exception as exc:
-        # If the PO-token path itself fails with a bot check (e.g. token
-        # generation failing on the host), retry ONCE plain — default
-        # clients, no PO args — which is the path that works on a clean
-        # IP. Other errors are not retried. Max 2 YouTube calls/request.
-        if platform == "YouTube" and is_bot_check(exc) and pot_available():
-            info, _ = _extract_once(url, platform, download, outtmpl, fmt,
-                                    use_pot=False)
-            return info
-        raise
+        if platform != "YouTube" or not is_bot_check(exc):
+            raise
+        last_exc = exc
+        # PO-token path bot-walled ho to pehle ek plain retry (default
+        # clients, saaf IP par yehi chalta hai).
+        if pot_available():
+            try:
+                info, _ = _extract_once(url, platform, download, outtmpl,
+                                        fmt, use_pot=False)
+                return info
+            except Exception as plain_exc:
+                if not is_bot_check(plain_exc):
+                    raise
+                last_exc = plain_exc
+        # Phir alternate player clients bari bari, hadd ke andar.
+        # 2026-12-26 asal case: ek Short bot-check par atki thi jabke
+        # aam video chal rahi thi, aur koi fallback try hi nahi hota
+        # tha (POT band tha, plain retry sirf POT par tha).
+        deadline = time.time() + YT_FALLBACK_DEADLINE
+        attempts = 0
+        for clients in YT_FALLBACK_CLIENT_SETS:
+            if attempts >= YT_FALLBACK_MAX or time.time() >= deadline:
+                break
+            attempts += 1
+            try:
+                info, _ = _extract_once(
+                    url, platform, download, outtmpl, fmt, use_pot=False,
+                    player_clients=clients)
+                return info
+            except Exception as fb_exc:
+                if not is_bot_check(fb_exc):
+                    raise
+                last_exc = fb_exc
+        raise last_exc
 
 
 def download_from_info(info, fmt, outtmpl, platform=None):
@@ -466,7 +532,7 @@ INFO_RAW = OrderedDict()     # key -> (expires, raw yt-dlp info, created)
 INFO_CACHE_LOCK = threading.Lock()
 
 
-def _cache_get(cache, key):
+def _cache_get(cache, key, deep=True):
     now = time.time()
     with INFO_CACHE_LOCK:
         entry = cache.get(key)
@@ -480,7 +546,7 @@ def _cache_get(cache, key):
         # Sliding renew, hard age cap ke andar.
         cache[key] = (min(now + INFO_CACHE_TTL,
                           created + INFO_CACHE_MAX_AGE), value, created)
-    return copy.deepcopy(value)
+    return copy.deepcopy(value) if deep else value
 
 
 def info_cache_get(key):
@@ -503,7 +569,11 @@ def info_cache_put(key, payload, raw=None):
 
 
 def info_raw_get(key):
-    return _cache_get(INFO_RAW, key)
+    # Deepcopy NAHI: raw dict bara hota hai aur wahid caller
+    # (prepare_download -> download_from_info) istemal se pehle khud
+    # deepcopy karta hai. Pehle do baar copy hoti thi (CPU+RAM zaya).
+    # Caller isay mutate na kare.
+    return _cache_get(INFO_RAW, key, deep=False)
 
 
 _LAST_SWEEP = 0.0
@@ -527,8 +597,22 @@ def sweep_expired(force=False):
             for k in dead:
                 del cache[k]
             counts[name] = len(dead)
-    counts["prepared"] = cleanup_prepared()
+    counts["prepared"] = cleanup_prepared(force=True)
     return counts
+
+
+def sweep_expired_async():
+    """Health/page request ko sweep se kabhi na roko: waqt ho gaya ho
+    to ek background daemon thread saaf kar de, jawab foran jaye.
+    (Pehle har 60s mein ek health request rmtree tak khud karti thi —
+    controller ko wahi health slow dikhti thi.)"""
+    now = time.time()
+    with _SWEEP_LOCK:
+        if now - _LAST_SWEEP < 60:
+            return False
+    threading.Thread(target=sweep_expired, daemon=True,
+                     name="sweep").start()
+    return True
 
 
 class _OgRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -629,6 +713,7 @@ class BusyError(ValueError):
 INFO_INFLIGHT = {}      # key -> {"event", "payload", "error"}
 INFO_SEM = threading.BoundedSemaphore(INFO_SLOTS)
 INFO_ACTIVE = 0
+INFO_WAITING = 0        # slot queue mein kharay leader (cap INFO_QUEUE_MAX)
 
 
 def info_payload(url, platform_hint=None):
@@ -677,7 +762,7 @@ def info_payload(url, platform_hint=None):
                 cached["cached"] = True
                 return cached
             continue
-        global INFO_ACTIVE
+        global INFO_ACTIVE, INFO_WAITING
         try:
             # Double-check: leader bannay se pehle kisi aur ne cache
             # bhar diya ho to dobara extraction nahi (coalesce race).
@@ -686,7 +771,18 @@ def info_payload(url, platform_hint=None):
                 flight["payload"] = copy.deepcopy(cached)
                 cached["cached"] = True
                 return cached
-            if not INFO_SEM.acquire(timeout=INFO_WAIT):
+            with INFO_CACHE_LOCK:
+                if INFO_WAITING >= INFO_QUEUE_MAX:
+                    raise BusyError(
+                        "Server abhi busy hai — bohat log ek saath video "
+                        "dekh rahe hain. Thoda intezar karke dobara try karo.")
+                INFO_WAITING += 1
+            try:
+                got_slot = INFO_SEM.acquire(timeout=INFO_WAIT)
+            finally:
+                with INFO_CACHE_LOCK:
+                    INFO_WAITING -= 1
+            if not got_slot:
                 raise BusyError(
                     "Server abhi busy hai — bohat log ek saath video "
                     "dekh rahe hain. Thoda intezar karke dobara try karo.")
@@ -734,13 +830,26 @@ PREPARED_BY_KEY = {}          # (normalized_url, format_id) -> token
 PREPARED_LOCK = threading.Lock()
 PREPARE_SEM = threading.BoundedSemaphore(PREPARE_SLOTS)
 PREPARE_ACTIVE = 0
+PREPARE_WAITING = 0     # slot queue mein kharay leader (cap PREPARE_QUEUE_MAX)
 PREPARE_INFLIGHT = {}         # key -> {"event": Event, "token":, "error":}
 
 
-def cleanup_prepared():
+_LAST_PREPARED_CLEANUP = 0.0
+_PREPARED_CLEANUP_LOCK = threading.Lock()
+
+
+def cleanup_prepared(force=False):
     """Expired prepared hatao; ginti wapas. rmtree lock ke BAHAR:
-    bari dir delete karte hue lock pakarna sab prepare/file rokta tha."""
+    bari dir delete karte hue lock pakarna sab prepare/file rokta tha.
+    Throttled (30s): har prepare/file request par poora dict scan +
+    rmtree nahi — expired entry wese bhi har caller khud check karta
+    hai, ye sirf disk housekeeping hai."""
+    global _LAST_PREPARED_CLEANUP
     now = time.time()
+    with _PREPARED_CLEANUP_LOCK:
+        if not force and now - _LAST_PREPARED_CLEANUP < 30:
+            return 0
+        _LAST_PREPARED_CLEANUP = now
     dirs = []
     with PREPARED_LOCK:
         expired = [t for t, v in PREPARED.items() if v["expires"] < now]
@@ -888,7 +997,7 @@ def prepare_download(url, format_id):
 
 def prepare_cached(url, format_id):
     """Reuse / de-duplicate prepared downloads; bound heavy concurrency."""
-    global PREPARE_ACTIVE
+    global PREPARE_ACTIVE, PREPARE_WAITING
     cleanup_prepared()
     key = (normalize_url(url), format_id)
     while True:
@@ -928,7 +1037,18 @@ def prepare_cached(url, format_id):
             continue  # leader vanished without a result; retry as leader
 
         try:
-            if not PREPARE_SEM.acquire(timeout=PREPARE_WAIT):
+            with PREPARED_LOCK:
+                if PREPARE_WAITING >= PREPARE_QUEUE_MAX:
+                    raise BusyError(
+                        "Server abhi busy hai — bohat log download kar rahe "
+                        "hain. Thoda intezar karke dobara try karo.")
+                PREPARE_WAITING += 1
+            try:
+                got_slot = PREPARE_SEM.acquire(timeout=PREPARE_WAIT)
+            finally:
+                with PREPARED_LOCK:
+                    PREPARE_WAITING -= 1
+            if not got_slot:
                 raise BusyError(
                     "Server abhi busy hai — bohat log download kar rahe hain. "
                     "Thoda intezar karke dobara try karo.")
@@ -1012,9 +1132,11 @@ def static_bytes(target):
         hit = STATIC_CACHE.get(str(target))
         if hit and hit[0] == mtime:
             STATIC_CACHE.move_to_end(str(target))
-            return hit[1], hit[2], hit[3]
+            return hit[1], hit[2], hit[3], mtime
     body = target.read_bytes()
-    gz = gzip.compress(body, compresslevel=6) if len(body) > 1024 else None
+    # gzip-9: ek baar compress, cache se baar-baar jata hai — page
+    # chhota, CPU sirf pehli baar.
+    gz = gzip.compress(body, compresslevel=9) if len(body) > 1024 else None
     etag = '"%x-%x"' % (int(mtime * 1000), len(body))
     if len(body) <= STATIC_CACHE_MAX_BYTES:
         with STATIC_LOCK:
@@ -1022,19 +1144,53 @@ def static_bytes(target):
             STATIC_CACHE.move_to_end(str(target))
             while len(STATIC_CACHE) > STATIC_CACHE_MAX:
                 STATIC_CACHE.popitem(last=False)
-    return body, gz, etag
+    return body, gz, etag, mtime
+
+
+_PUBLIC_RESOLVED = {"src": None, "path": None}
+
+
+def _public_resolved():
+    """PUBLIC.resolve() har static request par filesystem na chhuye
+    (200 user burst); PUBLIC badle (test) to dobara resolve."""
+    if _PUBLIC_RESOLVED["src"] != str(PUBLIC):
+        _PUBLIC_RESOLVED.update(src=str(PUBLIC), path=PUBLIC.resolve())
+    return _PUBLIC_RESOLVED["path"]
 
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "SDownload/2.0"
     protocol_version = "HTTP/1.1"   # keep-alive; every reply sets a length
     # Idle/slow client handler thread hamesha nahi rok sakta (slow-loris
-    # se 64 threads bhar jayen to health bhi band ho jati thi). Ye har
-    # socket operation ki khamoshi ki had hai, kul download ki nahi.
-    timeout = 60
+    # se threads bhar jayen to health bhi band ho jati thi). 15s: idle
+    # keep-alive connection thread jald chhorta hai (pehle 60s tak
+    # rokta tha — 200 user par threads idle connections mein phansay
+    # rehte thay). File stream ke doran 60s (stream_file set karta
+    # hai) taake slow mobile download na kate. Ye har socket
+    # operation ki khamoshi ki had hai, kul download ki nahi.
+    timeout = 15
+    STREAM_TIMEOUT = 60
+
+    def setup(self):
+        super().setup()
+        try:
+            # Chhota JSON jawab Nagle+delayed-ACK par ~40ms na ruke.
+            self.connection.setsockopt(socket.IPPROTO_TCP,
+                                       socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
 
     def log_message(self, fmt, *args):
-        print("%s %s" % (self.address_string(), fmt % args), flush=True)
+        # Health poll + 304 revalidation har baar print+flush nahi:
+        # controller har kuch second health maarta hai, print flush
+        # slow disk/pipe par jawab ko bhi rok sakta hai.
+        try:
+            line = fmt % args
+        except Exception:
+            line = ""
+        if "/api/health" in line or ' 304 ' in line or line.endswith(" 304"):
+            return
+        print("%s %s" % (self.address_string(), line), flush=True)
 
     def send_error(self, code, message=None, explain=None):
         # Never a raw HTML/black error page — JSON the site can display.
@@ -1050,9 +1206,13 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        # Preflight cache: page (pages.dev) se backend cross-origin hai,
+        # warna har info/prepare se pehle ek extra OPTIONS round-trip.
+        self.send_header("Access-Control-Max-Age", "86400")
 
-    def send_json(self, obj, status=200):
-        body = json.dumps(obj).encode()
+    def send_json(self, obj, status=200, retry_after=None):
+        body = json.dumps(obj, ensure_ascii=False,
+                          separators=(",", ":")).encode()
         gz = (len(body) > 1024
               and "gzip" in (self.headers.get("Accept-Encoding") or ""))
         if gz:
@@ -1065,6 +1225,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Encoding", "gzip")
                 self.send_header("Vary", "Accept-Encoding")
             self.send_header("Cache-Control", "no-store")
+            if retry_after:
+                # Busy/rate par client ko sach batao kab dobara aaye —
+                # andha retry server ko aur dabata hai.
+                self.send_header("Retry-After", str(retry_after))
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             if self.command != "HEAD":
@@ -1091,14 +1255,15 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/api/health":
-            sweep_expired()   # throttled 60s; aam health par no-op
+            sweep_expired_async()   # background; health kabhi nahi rukti
             with INFO_CACHE_LOCK:
                 cache_n = len(INFO_CACHE)
+                info_active, info_inflight = INFO_ACTIVE, len(INFO_INFLIGHT)
+                info_waiting = INFO_WAITING
             with PREPARED_LOCK:
                 prepared_n = len(PREPARED)
                 active = PREPARE_ACTIVE
-            with INFO_CACHE_LOCK:
-                info_active, info_inflight = INFO_ACTIVE, len(INFO_INFLIGHT)
+                prepare_waiting = PREPARE_WAITING
             # Health halka hai: koi network ping / heavy kaam nahi.
             return self.send_json({
                 "ok": True, "version": VERSION, "yt_dlp": YT_DLP_VERSION,
@@ -1106,6 +1271,8 @@ class Handler(BaseHTTPRequestHandler):
                 "prepare_active": active, "prepare_slots": PREPARE_SLOTS,
                 "info_active": info_active, "info_slots": INFO_SLOTS,
                 "info_inflight": info_inflight,
+                "info_waiting": info_waiting,
+                "prepare_waiting": prepare_waiting,
                 "pot": pot_cached()})
         if parsed.path == "/api/download":
             return self.handle_download(urllib.parse.parse_qs(parsed.query))
@@ -1162,7 +1329,7 @@ class Handler(BaseHTTPRequestHandler):
         if not rate_ok(self.client_ip()):
             return self.send_json(
                 {"error": "Bohat zyada requests ho gayi hain. "
-                          "Ek minute baad dobara try karo."}, 429)
+                          "Ek minute baad dobara try karo."}, 429, retry_after=30)
         try:
             data = json.loads(body or b"{}")
             if not isinstance(data, dict):
@@ -1177,7 +1344,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             return self.send_json(info_payload(url, data.get("platform")))
         except BusyError as e:
-            return self.send_json({"error": str(e), "busy": True}, 429)
+            return self.send_json({"error": str(e), "busy": True}, 429, retry_after=10)
         except ValueError as e:
             return self.send_json({"error": str(e)}, 400)
         except Exception as e:
@@ -1189,7 +1356,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             token, entry, reused = prepare_cached(url, format_id)
         except BusyError as e:
-            return self.send_json({"error": str(e), "busy": True}, 429)
+            return self.send_json({"error": str(e), "busy": True}, 429, retry_after=15)
         except ValueError as e:
             return self.send_json({"error": str(e)}, 502)
         return self.send_json({
@@ -1241,12 +1408,24 @@ class Handler(BaseHTTPRequestHandler):
                 return
             fh.seek(start)
             remaining = length
-            while remaining > 0:
-                chunk = fh.read(min(1024 * 1024, remaining))
-                if not chunk:
-                    break
-                self.wfile.write(chunk)
-                remaining -= len(chunk)
+            # Stream ke doran lamba timeout (slow mobile download na
+            # kate), chunk 256KB (96 thread bhi RAM mein halke).
+            try:
+                self.connection.settimeout(self.STREAM_TIMEOUT)
+            except OSError:
+                pass
+            try:
+                while remaining > 0:
+                    chunk = fh.read(min(256 * 1024, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+            finally:
+                try:
+                    self.connection.settimeout(self.timeout)
+                except OSError:
+                    pass
         finally:
             fh.close()
 
@@ -1276,13 +1455,14 @@ class Handler(BaseHTTPRequestHandler):
         rel = "index.html" if path in ("/", "") else urllib.parse.unquote(path).lstrip("/")
         try:
             target = (PUBLIC / rel).resolve()
-            if PUBLIC.resolve() not in target.parents and target != PUBLIC.resolve():
+            public_resolved = _public_resolved()
+            if public_resolved not in target.parents and target != public_resolved:
                 return self.send_json({"error": "Not found."}, 404)
             if not target.is_file():
                 target = PUBLIC / "index.html"
             if not target.is_file():
                 return self.send_json({"error": "Frontend not found."}, 404)
-            body, gz, etag = static_bytes(target)
+            body, gz, etag, mtime = static_bytes(target)
         except (OSError, ValueError):
             # Null byte / bohat lamba path / beech mein gayab file:
             # saaf 404, handler crash nahi.
@@ -1294,7 +1474,21 @@ class Handler(BaseHTTPRequestHandler):
         cache_ctl = ("no-cache" if is_html else
                      "public, max-age=604800, stale-while-revalidate=86400"
                      if target.suffix.lower() in STATIC_EXTS else "no-cache")
-        if (self.headers.get("If-None-Match") or "").strip() in (etag, "*"):
+        # Revalidation: ETag (weak/list form bhi, jo proxy/browser
+        # bhejte hain) ya sirf If-Modified-Since — dono par 304.
+        inm = self.headers.get("If-None-Match") or ""
+        etag_match = any(t.strip().removeprefix("W/") in (etag, "*")
+                         for t in inm.split(",") if t.strip())
+        ims_match = False
+        if not inm:
+            ims = self.headers.get("If-Modified-Since") or ""
+            if ims:
+                try:
+                    from email.utils import parsedate_to_datetime
+                    ims_match = parsedate_to_datetime(ims).timestamp() >= int(mtime)
+                except Exception:
+                    ims_match = False
+        if etag_match or ims_match:
             try:
                 self.send_response(304)
                 self.cors()
@@ -1314,9 +1508,13 @@ class Handler(BaseHTTPRequestHandler):
                              MIME.get(target.suffix, "application/octet-stream"))
             if use_gz:
                 self.send_header("Content-Encoding", "gzip")
-                self.send_header("Vary", "Accept-Encoding")
             self.send_header("Content-Length", str(len(payload)))
             self.send_header("ETag", etag)
+            from email.utils import formatdate
+            self.send_header("Last-Modified", formatdate(mtime, usegmt=True))
+            if gz:
+                # Cache gzip wala jawab bina-gzip client ko na de.
+                self.send_header("Vary", "Accept-Encoding")
             self.send_header("Cache-Control", cache_ctl)
             self.end_headers()
             if self.command != "HEAD":
@@ -1330,13 +1528,13 @@ class Handler(BaseHTTPRequestHandler):
         if not rate_ok(self.client_ip()):
             return self.send_json(
                 {"error": "Bohat zyada requests ho gayi hain. "
-                          "Ek minute baad dobara try karo."}, 429)
+                          "Ek minute baad dobara try karo."}, 429, retry_after=30)
         url = (qs.get("url") or [""])[0].strip()
         format_id = (qs.get("format_id") or [""])[0].strip()
         try:
             token, entry, _ = prepare_cached(url, format_id)
         except BusyError as e:
-            return self.send_json({"error": str(e)}, 429)
+            return self.send_json({"error": str(e)}, 429, retry_after=15)
         except ValueError as e:
             return self.send_json({"error": str(e)}, 502)
         try:
