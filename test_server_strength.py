@@ -360,7 +360,7 @@ finally:
     srv.shutdown()
 
 # ---- v10: LRU + sliding TTL + static ETag/cache + keep-alive body ----
-ok(server.VERSION == "14", "version 14")
+ok(server.VERSION == "15", "version 15")
 server.INFO_CACHE.clear(); server.INFO_RAW.clear()
 orig_cap = server.INFO_CACHE_MAX; server.INFO_CACHE_MAX = 3
 for i in range(3):
@@ -460,7 +460,7 @@ try:
     ok(r.status == 404, "unknown POST JSON 404")
     conn.request("GET", "/api/health")
     r = conn.getresponse(); health = json.loads(r.read())
-    ok(r.status == 200 and health["version"] == "14",
+    ok(r.status == 200 and health["version"] == "15",
        "keep-alive saaf: body ke baad agli request sahi")
     conn.close()
     # 200 page users dobara, ETag revalidation ke saath
@@ -532,7 +532,7 @@ try:
     with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health",
                                 timeout=5) as resp:
         raw_health = resp.read(); health = json.loads(raw_health)
-    ok(time.time() - t0 < 1 and health["version"] == "14"
+    ok(time.time() - t0 < 1 and health["version"] == "15"
        and "info_waiting" in health and "prepare_waiting" in health,
        "health foran + waiting counts sach")
     ok(b'"ok":true' in raw_health, "compact JSON (fazool spaces nahi)")
@@ -606,7 +606,7 @@ try:
     info = server.extract(URL, platform="YouTube")
     ok(info["title"].startswith("Test"),
        "bot-check fallback: ios client se info mil gaya")
-    ok(seen == [None, ["tv"], ["android_vr"], ["ios"]],
+    ok(seen == [["visionos"], None, ["tv"], ["android_vr"], ["ios"]],
        f"fallback tartib sahi ({seen})")
 
     seen.clear()
@@ -620,7 +620,7 @@ try:
         ok(False, "sab bot-walled hon to error aana chahiye")
     except Exception as e:
         ok(server.is_bot_check(e), "sab fail: honest bot-check error")
-    ok(len(seen) == 1 + server.YT_FALLBACK_MAX,
+    ok(len(seen) == 2 + server.YT_FALLBACK_MAX,
        f"fallback hadd bandhi hui ({len(seen)} attempts)")
 
     seen.clear()
@@ -721,6 +721,59 @@ try:
 finally:
     server.yt_dlp.YoutubeDL, server.pot_available = orig_ydl, orig_pot
 
+
+# --- v15 FULL FAST: visionos pehle, POT human rasta peeche ---
+server.extract = _real_extract
+_orig_once15, _orig_pot15 = server._extract_once, server.pot_available
+WEAK = dict(FAKE_INFO, formats=[{"format_id": "18", "height": 360,
+            "width": 640, "ext": "mp4", "acodec": "aac",
+            "vcodec": "avc1", "tbr": 500}])
+try:
+    server.pot_available = lambda: True
+    seen = []
+    def fast_once(url, platform, download, outtmpl, fmt, use_pot,
+                  player_clients=None):
+        seen.append((player_clients, use_pot))
+        return dict(FAKE_INFO), False
+    server._extract_once = fast_once
+    info = server.extract(URL, platform="YouTube")
+    ok(seen == [(["visionos"], False)] and info["title"].startswith("Test"),
+       "v15: tez visionos akela, POT rasta chala hi nahi")
+
+    seen.clear()
+    def weak_then_pot(url, platform, download, outtmpl, fmt, use_pot,
+                      player_clients=None):
+        seen.append(player_clients)
+        return (dict(WEAK), False) if player_clients else (dict(FAKE_INFO), True)
+    server._extract_once = weak_then_pot
+    info = server.extract(URL, platform="YouTube")
+    ok(seen == [["visionos"], None]
+       and server._ladder_top(info) == 720,
+       "v15: kamzor 360 ladder par POT rasta, behtar quality mili")
+
+    def weak_pot_fails(url, platform, download, outtmpl, fmt, use_pot,
+                       player_clients=None):
+        if player_clients:
+            return dict(WEAK), False
+        raise BOT
+    server._extract_once = weak_pot_fails
+    info = server.extract(URL, platform="YouTube")
+    ok(server._ladder_top(info) == 360,
+       "v15: POT fail ho to kamzor tez natija hi wapas, error nahi")
+
+    seen.clear()
+    def bot_then_pot(url, platform, download, outtmpl, fmt, use_pot,
+                     player_clients=None):
+        seen.append(player_clients)
+        if player_clients:
+            raise BOT
+        return dict(WEAK), True
+    server._extract_once = bot_then_pot
+    info = server.extract(URL, platform="YouTube")
+    ok(seen == [["visionos"], None] and server._ladder_top(info) == 360,
+       "v15: visionos bot-walled to POT human rasta (owner Short wala)")
+finally:
+    server._extract_once, server.pot_available = _orig_once15, _orig_pot15
 
 print(f"\n{'ALL PASS' if not fails else 'FAILURES: ' + str(fails)}")
 sys.exit(1 if fails else 0)

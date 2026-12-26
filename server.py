@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""S Download backend v14: frontend + /api/info + /api/prepare + /api/file.
+"""S Download backend v15: frontend + /api/info + /api/prepare + /api/file.
+v15 FULL FAST: YouTube pehle sirf visionos client se (JS player nahi
+chahiye, PO token nahi chahiye, full quality ladder) — pehle 5 client
+(mweb,tv,web_safari,android_vr,ios) bari bari chalte thay, info ~13-15s
+aur sirf 360p milti thi. visionos rok jaye/kamzor ladder de to purana
+POT human rasta (wahi 5 client + PO token) phir fallback clients.
 v14: v13 bootstrap live fail fix — npm ke child scripts (canvas/@swc
 install) `node` ko PATH mein dhoondte hain, Wispbyte par bootstrap node
 PATH mein nahi tha, npm ci exit 127 par gira. Ab har bootstrap step ke
@@ -116,7 +121,7 @@ PREPARED_MAX_FILES = env_int("PREPARED_MAX_FILES", 24, 1, 200)
 PREPARED_MAX_MB = env_int("PREPARED_MAX_MB", 512, 100, 20000)
 CLEAR_CACHE_COOLDOWN = 10           # seconds; baar-baar clear abuse rok
 MAX_BODY = 65536
-VERSION = "14"
+VERSION = "15"
 # Optional bgutil PO-token provider (separate local HTTP server). When it
 # answers /ping, YouTube extraction routes through it; when it is absent
 # or down, extraction proceeds exactly as before. NOTE: a PO token does
@@ -638,46 +643,104 @@ def _extract_once(url, platform, download, outtmpl, fmt, use_pot,
     return info, pot_used
 
 
+# v15 FULL FAST: pehle sirf visionos client. Naap (2026-12-27, local
+# yt-dlp 2026.12.12): visionos akela ~3s + full ladder (2160 tak, Short
+# par 1080 tak); purana 5-client POT rasta ~11s local / live info
+# 11-15s aur sirf 360p (mweb waghera adaptive ladder nahi dete, aur
+# yt-dlp list ke saare client bari bari chalata hai). visionos ko JS
+# player bhi nahi chahiye (REQUIRE_JS_PLAYER False) aur PO token bhi
+# nahi — is liye tez hai. Rok lage ya kamzor ladder aaye to purana POT
+# human rasta waisay hi chalta hai, quality/speed dono ka asal farq.
+YT_FAST_CLIENTS = ["visionos"]
+
+
+def _ladder_top(info):
+    """Info mein sab se bari asal video quality (short side), 0 agar
+    koi video format hi nahi (sirf storyboard/audio)."""
+    top = 0
+    for f in (info or {}).get("formats") or []:
+        if f.get("vcodec") in (None, "none"):
+            continue
+        w, h = f.get("width"), f.get("height")
+        short = min(w, h) if (w and h) else (h or w)
+        if short:
+            top = max(top, short)
+    return top
+
+
+def _hard_error(exc):
+    """Private/login/age/removed: doosra client bhi nahi chalega,
+    waqt zaya kiye baghair wahi error do. Bot-check hard nahi hai
+    (us mein 'sign in' aata hai, is liye pehle woh check)."""
+    if is_bot_check(exc):
+        return False
+    msg = str(exc).lower()
+    return any(k in msg for k in (
+        "private", "login", "age", "members-only",
+        "not available in your country", "removed", "deleted", "404"))
+
+
 def extract(url, platform=None, download=False, outtmpl=None, fmt=None):
-    try:
+    if platform != "YouTube":
         info, _ = _extract_once(url, platform, download, outtmpl, fmt,
                                 use_pot=True)
         return info
+    weak_info = None
+    last_exc = None
+    # 1) Tez rasta: visionos akela, POT/JS baghair.
+    try:
+        info, _ = _extract_once(url, platform, download, outtmpl, fmt,
+                                use_pot=False,
+                                player_clients=YT_FAST_CLIENTS)
+        if _ladder_top(info) > 360:
+            return info
+        weak_info = info  # chal to gaya, ladder kamzor hai
     except Exception as exc:
-        if platform != "YouTube" or not is_bot_check(exc):
+        if _hard_error(exc):
             raise
         last_exc = exc
-        # PO-token path bot-walled ho to pehle ek plain retry (default
-        # clients, saaf IP par yehi chalta hai).
-        if pot_available():
-            try:
-                info, _ = _extract_once(url, platform, download, outtmpl,
-                                        fmt, use_pot=False)
-                return info
-            except Exception as plain_exc:
-                if not is_bot_check(plain_exc):
-                    raise
-                last_exc = plain_exc
-        # Phir alternate player clients bari bari, hadd ke andar.
-        # 2026-12-26 asal case: ek Short bot-check par atki thi jabke
-        # aam video chal rahi thi, aur koi fallback try hi nahi hota
-        # tha (POT band tha, plain retry sirf POT par tha).
-        deadline = time.time() + YT_FALLBACK_DEADLINE
-        attempts = 0
-        for clients in YT_FALLBACK_CLIENT_SETS:
-            if attempts >= YT_FALLBACK_MAX or time.time() >= deadline:
-                break
-            attempts += 1
-            try:
-                info, _ = _extract_once(
-                    url, platform, download, outtmpl, fmt, use_pot=True,
-                    player_clients=clients)
-                return info
-            except Exception as fb_exc:
-                if not is_bot_check(fb_exc):
-                    raise
-                last_exc = fb_exc
-        raise last_exc
+    # 2) POT human rasta: purana 5-client + PO token (owner Short isi
+    # se chali thi). Kamzor tez natija haath mein ho to behtar ladder
+    # wala rakho; ye rasta fail ho to kamzor wala hi wapas do.
+    try:
+        info, _ = _extract_once(url, platform, download, outtmpl, fmt,
+                                use_pot=True)
+        if weak_info is None or _ladder_top(info) >= _ladder_top(weak_info):
+            return info
+        return weak_info
+    except Exception as exc:
+        if weak_info is not None and _ladder_top(weak_info) > 0:
+            return weak_info
+        if _hard_error(exc):
+            raise
+        last_exc = exc
+    # 3) POT rasta bot-walled ho to ek plain retry (default clients).
+    if pot_available():
+        try:
+            info, _ = _extract_once(url, platform, download, outtmpl,
+                                    fmt, use_pot=False)
+            return info
+        except Exception as plain_exc:
+            if not is_bot_check(plain_exc):
+                raise
+            last_exc = plain_exc
+    # 4) Alternate player clients bari bari, hadd ke andar.
+    deadline = time.time() + YT_FALLBACK_DEADLINE
+    attempts = 0
+    for clients in YT_FALLBACK_CLIENT_SETS:
+        if attempts >= YT_FALLBACK_MAX or time.time() >= deadline:
+            break
+        attempts += 1
+        try:
+            info, _ = _extract_once(
+                url, platform, download, outtmpl, fmt, use_pot=True,
+                player_clients=clients)
+            return info
+        except Exception as fb_exc:
+            if not is_bot_check(fb_exc):
+                raise
+            last_exc = fb_exc
+    raise last_exc
 
 
 def download_from_info(info, fmt, outtmpl, platform=None):
