@@ -1,5 +1,15 @@
 #!/usr/bin/env python3
-"""S Download backend v15: frontend + /api/info + /api/prepare + /api/file.
+"""S Download backend v16: frontend + /api/info + /api/prepare + /api/file.
+v16 AUR FULL FAST: (1) visionos tez rastay par sleep nahi (naap local
+~0.3s bachat, POT/fallback par human pacing waisi hi); (2) YouTube
+adaptive download video+audio parallel range chunks mein (4 workers,
+4MB range — ek connection par YouTube throttle karta hai, live prepare
+~1.8MB/s tha), fail ho to purana yt-dlp rasta; download_from_info par
+POT/sleep dobara nahi (info tayyar hai); (3) fresh info ke baad default
+quality background mein pehle se tayyar (size <=60MB, ek waqt mein ek,
+server busy ho to nahi) taake Download dabane par intezar kam ho;
+(4) download rok (403) par ek fresh extraction retry — kuch videos par
+live prepare 502/405 de raha tha.
 v15 FULL FAST: YouTube pehle sirf visionos client se (JS player nahi
 chahiye, PO token nahi chahiye, full quality ladder) — pehle 5 client
 (mweb,tv,web_safari,android_vr,ios) bari bari chalte thay, info ~13-15s
@@ -121,7 +131,14 @@ PREPARED_MAX_FILES = env_int("PREPARED_MAX_FILES", 24, 1, 200)
 PREPARED_MAX_MB = env_int("PREPARED_MAX_MB", 512, 100, 20000)
 CLEAR_CACHE_COOLDOWN = 10           # seconds; baar-baar clear abuse rok
 MAX_BODY = 65536
-VERSION = "15"
+VERSION = "16"
+# v16 pre-prepare: fresh info ke baad default quality pehle se tayyar.
+PREPREPARE = os.environ.get("PREPREPARE", "1").strip() not in (
+    "0", "false", "no")
+PREPREPARE_MAX_MB = env_int("PREPREPARE_MAX_MB", 60, 1, 800)
+# v16 parallel range download (YouTube adaptive formats).
+PARALLEL_WORKERS = env_int("PARALLEL_WORKERS", 4, 1, 8)
+PARALLEL_CHUNK = 4 * 1024 * 1024
 # Optional bgutil PO-token provider (separate local HTTP server). When it
 # answers /ping, YouTube extraction routes through it; when it is absent
 # or down, extraction proceeds exactly as before. NOTE: a PO token does
@@ -624,7 +641,10 @@ def _extract_once(url, platform, download, outtmpl, fmt, use_pot,
                 opts["extractor_args"]["youtubepot-bgutilhttp"] = {
                     "base_url": [POT_BASE_URL]}
                 pot_used = True
-            if YT_SLEEP_REQUESTS > 0:
+            # v16: visionos tez rastay par sleep nahi — ek user ki ek
+            # extraction hai, sub-requests ke beech rukna sirf der hai
+            # (local naap ~0.3s). Fallback/POT par pacing waisi hi.
+            if YT_SLEEP_REQUESTS > 0 and list(player_clients) != YT_FAST_CLIENTS:
                 opts["sleep_interval_requests"] = YT_SLEEP_REQUESTS
             node = js_node_path()
             if node:
@@ -745,7 +765,10 @@ def extract(url, platform=None, download=False, outtmpl=None, fmt=None):
 
 def download_from_info(info, fmt, outtmpl, platform=None):
     """Download using an already-extracted info dict. Avoids a second
-    webpage extract (faster, and far less likely to trip bot checks)."""
+    webpage extract (faster, and far less likely to trip bot checks).
+    v16: POT/sleep yahan dobara nahi — info tayyar hai, format URLs
+    usi mein hain; POT args process par token ki ghair-zaroori koshish
+    aur der karte thay."""
     opts = base_opts()
     opts.update({
         "format": fmt, "outtmpl": outtmpl,
@@ -755,10 +778,150 @@ def download_from_info(info, fmt, outtmpl, platform=None):
         "max_filesize": MAX_SIZE_MB * 1_000_000,
         "concurrent_fragment_downloads": 8,
     })
-    if platform == "YouTube":
-        youtube_opts(opts)
     with yt_dlp.YoutubeDL(opts) as ydl:
         ydl.process_ie_result(copy.deepcopy(info), download=True)
+
+
+# --- v16 parallel range download -------------------------------------
+# YouTube ek connection ko throttle karta hai (live prepare ~1.8MB/s,
+# local ek range 15.7MB par 32s, 2 parallel range 8.8s). Video+audio
+# ke 4MB range chunks 4 workers mein parallel laao, phir ffmpeg -c copy
+# merge (quality bilkul wahi, re-encode nahi). Sirf tab jab format ki
+# asal URL + filesize maloom ho; kuch bhi fail ho to caller puranay
+# yt-dlp rastay par jata hai. URL sirf extractor ke diye hue format se
+# aata hai, user input se nahi.
+def _range_download(url, headers, size, path):
+    """Ek file parallel range chunks mein. Asal bytes verify."""
+    if not url or not size or size <= 0:
+        raise ValueError("range download: size maloom nahi")
+    if size > MAX_SIZE_MB * 1_000_000:
+        raise ValueError("range download: size hadd se zyada")
+    chunks = [(s, min(size - 1, s + PARALLEL_CHUNK - 1))
+              for s in range(0, size, PARALLEL_CHUNK)]
+    with open(path, "wb") as fh:
+        fh.truncate(size)
+    errors = []
+
+    def one(span):
+        start, end = span
+        want = end - start + 1
+        last = None
+        for _ in range(3):
+            try:
+                req = urllib.request.Request(url, headers={
+                    **(headers or {}),
+                    "Range": f"bytes={start}-{end}"})
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    if getattr(resp, "status", 200) != 206:
+                        raise ValueError(
+                            f"range jawab {getattr(resp, 'status', '?')}")
+                    data = resp.read()
+                if len(data) != want:
+                    raise ValueError(
+                        f"range bytes {len(data)} != {want}")
+                with open(path, "r+b") as fh:
+                    fh.seek(start)
+                    fh.write(data)
+                return
+            except Exception as exc:  # retry, phir asal error upar
+                last = exc
+        errors.append(last)
+
+    workers = max(1, min(PARALLEL_WORKERS, len(chunks)))
+    threads = []
+    # Simple bounded pool: chunks ko workers mein baant kar chalao.
+    buckets = [chunks[i::workers] for i in range(workers)]
+
+    def run(bucket):
+        for span in bucket:
+            one(span)
+            if errors:
+                return
+
+    for bucket in buckets:
+        th = threading.Thread(target=run, args=(bucket,), daemon=True)
+        th.start()
+        threads.append(th)
+    for th in threads:
+        th.join()
+    if errors:
+        raise errors[0]
+    if os.path.getsize(path) != size:
+        raise ValueError("range download: file size match nahi")
+
+
+def _parallel_youtube_download(info, format_id, tmp):
+    """Chosen YouTube format parallel laao + merge. File path wapas.
+    Eligible na ho / fail ho to exception — caller yt-dlp par jayega."""
+    formats = (info or {}).get("formats") or []
+    chosen = next((f for f in formats
+                   if str(f.get("format_id")) == str(format_id)), None)
+    if not chosen or not chosen.get("url"):
+        raise ValueError("parallel: format URL nahi")
+    if not (chosen.get("url") or "").startswith(("http://", "https://")):
+        raise ValueError("parallel: format URL http nahi")
+    vsize = chosen.get("filesize") or chosen.get("filesize_approx")
+    if not vsize:
+        raise ValueError("parallel: filesize maloom nahi")
+    has_audio = chosen.get("acodec") not in (None, "none")
+    audio = None
+    if not has_audio:
+        audio, _ = best_audio(formats, info.get("duration"))
+        if (not audio or not audio.get("url")
+                or audio.get("ext") != "m4a"
+                or not (audio.get("filesize")
+                        or audio.get("filesize_approx"))):
+            raise ValueError("parallel: m4a audio tayyar nahi")
+    vpath = os.path.join(tmp, "video.part")
+    out = os.path.join(tmp, "video.mp4")
+    if audio is None:
+        _range_download(chosen["url"], chosen.get("http_headers"),
+                        int(vsize), vpath)
+        os.replace(vpath, out)
+        return out
+    # Video + audio ek saath (yt-dlp bari bari lata tha).
+    apath = os.path.join(tmp, "audio.part")
+    errors = []
+
+    def grab(fmt, size, path):
+        try:
+            _range_download(fmt["url"], fmt.get("http_headers"),
+                            int(size), path)
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=grab, args=(chosen, vsize, vpath),
+                         daemon=True),
+        threading.Thread(
+            target=grab,
+            args=(audio,
+                  audio.get("filesize") or audio.get("filesize_approx"),
+                  apath),
+            daemon=True),
+    ]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    if errors:
+        raise errors[0]
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise ValueError("parallel: ffmpeg nahi mila")
+    proc = subprocess.run(
+        [ffmpeg, "-y", "-v", "error", "-i", vpath, "-i", apath,
+         "-c", "copy", out],
+        capture_output=True, timeout=180)
+    if proc.returncode != 0 or not os.path.exists(out):
+        raise ValueError("parallel: merge fail "
+                         + proc.stderr.decode("utf-8", "ignore")[:200])
+    for p in (vpath, apath):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+    return out
 
 
 def fmt_size_bytes(f, duration):
@@ -1339,12 +1502,46 @@ def prepare_download(url, format_id):
                 f"Ye quality takreeban {chosen[0]['size_mb']} MB hai, "
                 f"{MAX_SIZE_MB} MB limit se zyada. Chhoti quality chuno.")
         fmt = selector_for(platform, format_id, chosen[0].get("has_audio"))
-        try:
-            download_from_info(raw, fmt, os.path.join(tmp, "video.%(ext)s"),
+
+        def attempt(info):
+            # v16: YouTube pehle parallel range (tez), fail ho to
+            # purana yt-dlp rasta waisay hi.
+            if platform == "YouTube":
+                try:
+                    _parallel_youtube_download(info, format_id, tmp)
+                    return
+                except Exception as par_exc:
+                    print("parallel download fail, yt-dlp rasta:",
+                          par_exc, flush=True)
+                    for name in ("video.part", "audio.part",
+                                 "video.mp4"):
+                        try:
+                            os.remove(os.path.join(tmp, name))
+                        except OSError:
+                            pass
+            download_from_info(info, fmt,
+                               os.path.join(tmp, "video.%(ext)s"),
                                platform=platform)
-        except Exception as e:
-            print("prepare download error:", platform, e, flush=True)
-            raise ValueError(friendly_error(e, platform))
+
+        try:
+            attempt(raw)
+        except Exception as first_exc:
+            # v16: rok (403/bot) par ek fresh extraction retry — kuch
+            # videos par live prepare isi par gir raha tha (502, jo
+            # proxy par 405 ban kar user ko dikhta tha). Fresh URL
+            # aksar chal jata hai; phir bhi fail ho to honest error.
+            print("prepare download error, fresh retry:",
+                  platform, first_exc, flush=True)
+            try:
+                fresh = extract(url, platform=platform)
+                if not fresh:
+                    raise first_exc
+                info_cache_put(key, payload_from_info(fresh, platform, url),
+                               raw=fresh)
+                attempt(fresh)
+            except Exception as e:
+                print("prepare download error:", platform, e, flush=True)
+                raise ValueError(friendly_error(e, platform))
         files = [p for p in Path(tmp).iterdir() if p.is_file()]
         if not files:
             raise ValueError("Download nahi ho saka. Dobara try karo.")
@@ -1452,6 +1649,48 @@ def prepare_cached(url, format_id):
             with PREPARED_LOCK:
                 PREPARE_INFLIGHT.pop(key, None)
             flight["event"].set()
+
+
+# -- v16 pre-prepare -------------------------------------------------------
+_PREPREPARE_SEM = threading.BoundedSemaphore(1)
+
+
+def _maybe_preprepare(url, payload):
+    """Fresh info ke baad default (sab se bari) quality background mein
+    pehle se tayyar karo — user quality dekh/chun raha hota hai, utni
+    der mein download chal raha hota hai, Download dabane par intezar
+    kam. Hadd: size <= PREPREPARE_MAX_MB, ek waqt mein ek, server par
+    asal prepare chal raha ho to bilkul nahi (asal user pehle).
+    Fail ho to khamoshi — user ke click par aam rasta waisay hi hai."""
+    if not PREPREPARE or not payload or payload.get("cached"):
+        return False
+    qualities = payload.get("qualities") or []
+    if not qualities:
+        return False
+    top = qualities[0]
+    size = top.get("size_mb")
+    if not size or size > PREPREPARE_MAX_MB:
+        return False
+    with PREPARED_LOCK:
+        if PREPARE_ACTIVE > 0:
+            return False
+        key = (normalize_url(url), top["format_id"])
+        if key in PREPARE_INFLIGHT or key in PREPARED_BY_KEY:
+            return False
+    if not _PREPREPARE_SEM.acquire(blocking=False):
+        return False
+
+    def run():
+        try:
+            prepare_cached(url, top["format_id"])
+        except Exception as exc:
+            print("pre-prepare fail (khamosh):", exc, flush=True)
+        finally:
+            _PREPREPARE_SEM.release()
+
+    threading.Thread(target=run, daemon=True,
+                     name="pre-prepare").start()
+    return True
 
 
 # -- per-IP rate limit ------------------------------------------------------
@@ -1713,7 +1952,9 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/prepare":
             return self.handle_prepare(url, str(data.get("format_id") or "").strip())
         try:
-            return self.send_json(info_payload(url, data.get("platform")))
+            result = info_payload(url, data.get("platform"))
+            _maybe_preprepare(url, result)
+            return self.send_json(result)
         except BusyError as e:
             return self.send_json({"error": str(e), "busy": True}, 429, retry_after=10)
         except ValueError as e:

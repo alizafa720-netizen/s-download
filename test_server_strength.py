@@ -360,7 +360,7 @@ finally:
     srv.shutdown()
 
 # ---- v10: LRU + sliding TTL + static ETag/cache + keep-alive body ----
-ok(server.VERSION == "15", "version 15")
+ok(server.VERSION == "16", "version 16")
 server.INFO_CACHE.clear(); server.INFO_RAW.clear()
 orig_cap = server.INFO_CACHE_MAX; server.INFO_CACHE_MAX = 3
 for i in range(3):
@@ -460,7 +460,7 @@ try:
     ok(r.status == 404, "unknown POST JSON 404")
     conn.request("GET", "/api/health")
     r = conn.getresponse(); health = json.loads(r.read())
-    ok(r.status == 200 and health["version"] == "15",
+    ok(r.status == 200 and health["version"] == "16",
        "keep-alive saaf: body ke baad agli request sahi")
     conn.close()
     # 200 page users dobara, ETag revalidation ke saath
@@ -532,7 +532,7 @@ try:
     with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health",
                                 timeout=5) as resp:
         raw_health = resp.read(); health = json.loads(raw_health)
-    ok(time.time() - t0 < 1 and health["version"] == "15"
+    ok(time.time() - t0 < 1 and health["version"] == "16"
        and "info_waiting" in health and "prepare_waiting" in health,
        "health foran + waiting counts sach")
     ok(b'"ok":true' in raw_health, "compact JSON (fazool spaces nahi)")
@@ -774,6 +774,85 @@ try:
        "v15: visionos bot-walled to POT human rasta (owner Short wala)")
 finally:
     server._extract_once, server.pot_available = _orig_once15, _orig_pot15
+
+# --- v16 AUR FULL FAST: parallel range + pre-prepare + retry ---
+import os as _os, tempfile as _tf
+# range download: fake opener, asal bytes sahi jagah
+_data = bytes(range(256)) * 40000  # ~10MB
+class _Resp:
+    status = 206
+    def __init__(self, body): self._b = body
+    def read(self): return self._b
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+_orig_urlopen = server.urllib.request.urlopen
+def _fake_urlopen(req, timeout=30):
+    rng = req.headers.get("Range") or req.get_header("Range")
+    s, e = rng.replace("bytes=", "").split("-")
+    return _Resp(_data[int(s):int(e) + 1])
+try:
+    server.urllib.request.urlopen = _fake_urlopen
+    with _tf.TemporaryDirectory() as _td:
+        _p = _os.path.join(_td, "v.part")
+        server._range_download("https://example.com/v", {}, len(_data), _p)
+        ok(open(_p, "rb").read() == _data,
+           "v16: parallel range download asal bytes sahi")
+    # range jawab 200 (range ignore) = fail, kharab file nahi
+    server.urllib.request.urlopen = lambda req, timeout=30: _Resp(b"x")
+    try:
+        with _tf.TemporaryDirectory() as _td:
+            server._range_download("https://example.com/v", {}, 1000,
+                                   _os.path.join(_td, "v.part"))
+        ok(False, "v16: range ignore par fail")
+    except Exception:
+        ok(True, "v16: range ignore par fail (fallback chalega)")
+finally:
+    server.urllib.request.urlopen = _orig_urlopen
+
+# parallel eligibility: filesize/URL na ho to saaf mana
+try:
+    server._parallel_youtube_download(
+        {"formats": [{"format_id": "22", "acodec": "aac"}]}, "22", "/tmp")
+    ok(False, "v16: parallel eligibility mana")
+except ValueError:
+    ok(True, "v16: parallel eligibility mana (URL/size nahi)")
+
+# download_from_info: POT/sleep dobara nahi
+_captured = {}
+class _CapDL:
+    def __init__(self, opts): _captured.update(opts)
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def process_ie_result(self, info, download=True): pass
+_orig_ydl16 = server.yt_dlp.YoutubeDL
+try:
+    server.yt_dlp.YoutubeDL = _CapDL
+    server.download_from_info({"id": "x"}, "22", "/tmp/v.%(ext)s",
+                              platform="YouTube")
+    ok("extractor_args" not in _captured
+       and "sleep_interval_requests" not in _captured,
+       "v16: download par POT/sleep dobara nahi")
+finally:
+    server.yt_dlp.YoutubeDL = _orig_ydl16
+
+# pre-prepare hadd: bari file / cached / busy par nahi
+ok(server._maybe_preprepare(URL, {"cached": True, "qualities": [
+    {"format_id": "22", "size_mb": 10}]}) is False,
+   "v16: pre-prepare cached par nahi")
+ok(server._maybe_preprepare(URL, {"cached": False, "qualities": [
+    {"format_id": "22", "size_mb": 999}]}) is False,
+   "v16: pre-prepare bari file par nahi")
+_orig_prepare_cached = server.prepare_cached
+_prepared = []
+try:
+    server.prepare_cached = lambda u, f: _prepared.append((u, f))
+    ok(server._maybe_preprepare(URL, {"cached": False, "qualities": [
+        {"format_id": "22", "size_mb": 10}]}) is True,
+       "v16: pre-prepare default quality shuru")
+    time.sleep(0.3)
+    ok(_prepared == [(URL, "22")], "v16: pre-prepare asal call hui")
+finally:
+    server.prepare_cached = _orig_prepare_cached
 
 print(f"\n{'ALL PASS' if not fails else 'FAILURES: ' + str(fails)}")
 sys.exit(1 if fails else 0)
